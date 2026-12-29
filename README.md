@@ -1,11 +1,11 @@
 # Whisker
 
 A native C23 Minecraft Java Edition 26.4.1 client for Linux. No JVM, and no Java code is ever run.
-It is an early build: you can explore and build in generated overworld terrain, but most of the game is still missing. See [parity](#parity).
+It is an early build: a launcher, the vanilla menus, and creative building in generated overworld terrain with ores and trees. Most of the game is still missing. See [parity](#parity).
 
 ## Build
 
-Needs GCC or Clang with C23, CMake, Ninja, glfw, curl, openssl, libdeflate, libpng and libsecret.
+Needs GCC or Clang with C23, CMake, Ninja, glfw, gtk4, curl, openssl, libdeflate, libpng, libsecret, openal and vorbisfile.
 Vulkan also needs `vulkan-headers` and `shaderc`; without them the build has OpenGL only.
 
 ```bash
@@ -18,18 +18,28 @@ cmake -G Ninja -B build && ninja -C build
 ./build/whisker
 ```
 
-The first start downloads the official 26.4.1 files from Mojang into `~/.local/share/whisker` and checks every SHA-1. Nothing of Mojang's is in this repository.
+This opens the launcher. Sign in, then press Play: it downloads the official 26.4.1 files from Mojang into `~/.local/share/whisker`, checks every SHA-1 and starts the game. Nothing is downloaded before you sign in, and nothing of Mojang's is in this repository.
 
 | Command | What it does |
 | --- | --- |
-| `whisker --fetch` | download and verify every file, then exit |
 | `whisker --test` | self-tests |
 | `whisker --bench 12` | benchmark each graphics API at a render distance |
 | `whisker --shot out.png vulkan 0 8.5 95 40` | render one frame without a window: seed, x, y, z |
 
-Controls: WASD, space, shift, ctrl to sprint, double space to fly, left click to break, right click to place, middle click to pick, E for blocks, F1 to hide the HUD, F3 for details.
+Controls: WASD, space, shift, ctrl to sprint, double space to fly, left click to break, right click to place, middle click to pick, 1-9 or the wheel for the hotbar, E for the inventory, Esc for the menu, F1 to hide the HUD, F2 for a screenshot, F3 for details, F11 for fullscreen.
 
-**Graphics API** is in Options: Default, Prefer OpenGL or Prefer Vulkan. It switches when you press Done, with no restart. Default and Vulkan try Vulkan 1.3 first, OpenGL tries OpenGL 4.6 first, and each falls back to the other.
+**Graphics API** is in Options, Video Settings: Default, Prefer OpenGL or Prefer Vulkan. It switches when you press Done, with no restart. Default and Vulkan try Vulkan 1.3 first, OpenGL tries OpenGL 4.6 first, and each falls back to the other.
+
+## Memory
+
+RAM used by the whole process on a Ryzen 7 8700F and RTX 5060. About 160 MB of the OpenGL figure is the graphics driver.
+
+| Render distance 12 | Loading, peak | Settled |
+| --- | --- | --- |
+| OpenGL | 547 MB | 324 MB |
+| Vulkan | 680 MB | 404 MB |
+
+The Vulkan figures were taken in a process that had already run OpenGL.
 
 ## Sign-in
 
@@ -40,7 +50,7 @@ It needs a Microsoft application ID with the redirect `http://localhost`, which 
 cmake -G Ninja -B build -DWHISKER_CLIENT_ID=your-id
 ```
 
-Singleplayer needs an account that owns the game. For development, `-DWHISKER_DEV=ON` lifts that for singleplayer only.
+Playing needs an account that owns the game. For development, `-DWHISKER_DEV=ON` lets `whisker --play` start without one, using files that are already there.
 
 ## Parity
 
@@ -50,15 +60,22 @@ Done and checked:
 - [x] all 1,311 blocks and 37,840 states with vanilla models and textures, checked against the 26.4.1 blockstate files
 - [x] overworld shape, biomes, surface, aquifers, ore veins, caves and canyons (compared with 200 real 1.21.1 chunks: every biome and 99.96% of blocks agree by type)
 - [x] walking, sprinting, sneaking, jumping, stepping, swimming and creative flight, from the vanilla constants
-- [x] breaking and placing blocks, block picker, edits kept between sessions
+- [x] breaking and placing blocks, edits kept between sessions
 - [x] Vulkan and OpenGL with live switching
+
+Built from the vanilla files and code and checked by eye, but not side by side with the running game:
+
+- [x] title screen with panorama and splash, pause, options, world list, create, edit and delete world
+- [x] HUD, F3, creative inventory with its tabs, search and saved hotbars
+- [x] block, step, interface and underwater sounds, menu and game music
 
 Written but not verified against the real game or service:
 
 - [ ] Microsoft, Xbox and Minecraft sign-in (needs an approved application ID)
 - [ ] sky, fog, sun, moon, sunrise and day cycle
 - [ ] smooth lighting, sky and block light, fluids
-- [ ] terrain against a real 26.4.1 world
+- [ ] terrain, ores, trees, plants, lakes, geodes and dripstone against a real 26.4.1 world
+- [ ] world spawn position
 
 Partly done:
 
@@ -66,16 +83,18 @@ Partly done:
 - [ ] collision uses the block models, which differ from vanilla shapes for some blocks
 - [ ] clouds are flat, translucent faces are sorted by chunk only
 - [ ] saves use Whisker's own format
+- [ ] options for features that do not exist yet are greyed out
 
 Missing:
 
-- [ ] trees, plants, ores, dungeons, icebergs, structures
+- [ ] structures, dungeons, fossils, icebergs, blue ice, coral, large dripstone, sculk patches
 - [ ] Nether and End
 - [ ] multiplayer, skins, chat, commands
 - [ ] Anvil world loading and saving
-- [ ] mobs, items, entities, particles, block entities
-- [ ] survival: health, hunger, inventory, crafting, tools, combat
+- [ ] mobs, dropped items, entities, particles, chests and other block entities in the world
+- [ ] survival: health, hunger, crafting, tools, combat
+- [ ] potion, enchanted book, painting and instrument variants, enchantment glint, animated icons
 - [ ] ticking: fluid flow, redstone, growth, random ticks
-- [ ] sound, music, languages, resource packs, data packs
+- [ ] biome ambience, languages other than English, resource packs, data packs
 - [ ] weather, stars, held item, player model
 - [ ] key binding, controller, accessibility and most other options
