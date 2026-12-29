@@ -17,6 +17,7 @@
 #include <gtk/gtk.h>
 #include <libdeflate.h>
 #include <libsecret/secret.h>
+#include <malloc.h>
 #include <math.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -94,16 +95,29 @@ static struct {
     pthread_cond_t cv;
     pthread_t th[64];
     Job *head, *tail;
-    int n;
+    int n, awake;
     bool stop;
     void (*exit)(void);
 } pool = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 static void *worker(void *arg) {
-    for (;;) {
+    for (bool awake = false;;) {
         pthread_mutex_lock(&pool.mu);
-        while (!pool.head && !pool.stop) pthread_cond_wait(&pool.cv, &pool.mu);
+        while (!pool.head && !pool.stop) {
+            struct timespec t;
+            clock_gettime(CLOCK_REALTIME, &t), t.tv_sec++;
+            if (!awake) pthread_cond_wait(&pool.cv, &pool.mu);
+            else if (pthread_cond_timedwait(&pool.cv, &pool.mu, &t) == ETIMEDOUT && !pool.head && !pool.stop) {
+                bool last = !--pool.awake;
+                awake = false;
+                pthread_mutex_unlock(&pool.mu);
+                if (pool.exit) pool.exit();
+                if (last) malloc_trim(0);
+                pthread_mutex_lock(&pool.mu);
+            }
+        }
         Job *j = pool.head;
+        pool.awake += j && !awake, awake |= !!j;
         if (j && !(pool.head = j->next)) pool.tail = nullptr;
         pthread_mutex_unlock(&pool.mu);
         if (!j) {
@@ -2789,19 +2803,82 @@ static void world_init(i64 seed) {
     W.material = rule(jget(s, "material_rule"), false);
 }
 
-typedef struct {
-    atomic_int refs;
-    int cx, cz, top;
-    u8 biome[256], quart[6 * 6 * (HEIGHT / 4)];
-    short height[256];
-    u16 b[];
-} Chunk;
+#define CHUNK_HEAD atomic_int refs; int cx, cz, top; u8 biome[256], quart[6 * 6 * (HEIGHT / 4)]; short height[256]
+typedef struct { CHUNK_HEAD; u16 b[]; } Flat;
+typedef struct { CHUNK_HEAD; u32 sec[HEIGHT / 16]; u16 d[]; } Chunk;
+
+static Chunk *chunk_pack(Flat *f) {
+    static _Thread_local u16 seen[1 << 16];
+    int n = (f->top + 15) / 16;
+    size_t at = 0;
+    Chunk *c = xalloc(sizeof *c + n * 8192ul);
+    memcpy(c, f, offsetof(Flat, b));
+    atomic_init(&c->refs, 1);
+    for (int i = 0; i < n; i++) {
+        const u16 *b = f->b + i * 4096;
+        u16 *pal = c->d + at;
+        int size = MIN(4096, (f->top - i * 16) * 256), k = 0;
+        for (int q = 0; q < size && k <= 256; q++)
+            if (!seen[b[q]]) {
+                if (k < 256) pal[k] = b[q];
+                seen[b[q]] = ++k;
+            }
+        if (size < 4096 && k <= 256 && !seen[S_AIR]) {
+            if (k < 256) pal[k] = S_AIR;
+            seen[S_AIR] = ++k;
+        }
+        int bits = k == 1 ? 0 : k <= 16 ? 4 : k <= 256 ? 8 : 15;
+        c->sec[i] = at << 4 | bits;
+        u8 *o = (u8 *)(pal + (1 << bits));
+        for (int q = 0; q < 4096 && bits; q++) {
+            int st = q < size ? b[q] : S_AIR;
+            if (bits == 4) o[q >> 1] |= (seen[st] - 1) << (q & 1) * 4;
+            else if (bits == 8) o[q] = seen[st] - 1;
+        }
+        for (int q = 0; q < size; q++) seen[b[q]] = 0;
+        seen[S_AIR] = 0;
+        if (bits == 15) {
+            for (int q = 0; q < 4096; q++) pal[q] = q < size ? b[q] : S_AIR;
+            at += 4096;
+        } else at += (1 << bits) + bits * 256;
+    }
+    free(f);
+    return realloc(c, sizeof *c + at * 2) ?: c;
+}
+
+static int chunk_get(const Chunk *c, int i) {
+    u32 s = c->sec[i >> 12], bits = s & 15;
+    const u16 *pal = c->d + (s >> 4);
+    const u8 *o = (const u8 *)(pal + (1 << bits));
+    i &= 4095;
+    return bits == 4 ? pal[o[i >> 1] >> (i & 1) * 4 & 15] : bits == 8 ? pal[o[i]] : pal[bits ? i : 0];
+}
+
+static void chunk_row(const Chunk *c, int i, u16 *out) {
+    u32 s = c->sec[i >> 12], bits = s & 15;
+    const u16 *pal = c->d + (s >> 4);
+    const u8 *o = (const u8 *)(pal + (1 << bits));
+    i &= 4095;
+    if (bits == 4) for (int x = 0; x < 8; x++) out[x * 2] = pal[o[i / 2 + x] & 15], out[x * 2 + 1] = pal[o[i / 2 + x] >> 4];
+    else if (bits == 8) for (int x = 0; x < 16; x++) out[x] = pal[o[i + x]];
+    else if (bits) memcpy(out, pal + i, 32);
+    else for (int x = 0; x < 16; x++) out[x] = *pal;
+}
+
+static Flat *chunk_flat(const Chunk *c, int top) {
+    Flat *f = xalloc(sizeof *f + top * 512ul);
+    memcpy(f, c, offsetof(Flat, b));
+    for (int i = 0; i < top * 256; i += 16)
+        if (i < c->top * 256) chunk_row(c, i, f->b + i);
+        else for (int x = 0; x < 16; x++) f->b[i + x] = S_AIR;
+    return f;
+}
 
 static void chunk_drop(Chunk *c) {
     if (c && atomic_fetch_sub(&c->refs, 1) == 1) free(c);
 }
 
-static int at(const Chunk *c, int x, int y, int z) { return (unsigned)(y - MINY) < (unsigned)c->top ? c->b[(y - MINY) << 8 | z << 4 | x] : S_AIR; }
+static int at(const Chunk *c, int x, int y, int z) { return (unsigned)(y - MINY) < (unsigned)c->top ? chunk_get(c, (y - MINY) << 8 | z << 4 | x) : S_AIR; }
 
 typedef struct { int level; u16 fluid; } Status;
 
@@ -3231,8 +3308,7 @@ static Chunk *generate(int cx, int cz) {
         }
     g->vh = hi + 1;
     int cap = MIN(HEIGHT, MAX(hi, 192) + 1);
-    Chunk *c = xalloc(sizeof *c + cap * 512ul);
-    atomic_init(&c->refs, 1);
+    Flat *c = xalloc(sizeof *c + cap * 512ul);
     c->cx = cx, c->cz = cz;
     memcpy(c->quart, g->quart, sizeof c->quart);
     for (int i = 0; i < cap * 256; i++) c->b[i] = S_AIR;
@@ -3289,7 +3365,7 @@ static Chunk *generate(int cx, int cz) {
             c->height[z << 4 | x] = t;
         }
     T.p = save;
-    return c;
+    return chunk_pack(c);
 }
 
 enum { TEX = 32, MIPS = 6, SUN = 2, CLOUD = SUN + 9, BLOCKTEX = CLOUD + 64, MAXTEX = 2048 };
@@ -6081,7 +6157,7 @@ static Decor *decorate(Chunk *const *nb) {
         for (int y = 0; y < HEIGHT; y++)
             for (int z = 0; z < 16; z++) {
                 u16 *o = dc->b + y * DL + at0 + z * DW;
-                if (y < c->top) memcpy(o, c->b + (y << 8 | z << 4), 32);
+                if (y < c->top) chunk_row(c, y << 8 | z << 4, o);
                 else
                     for (int x = 0; x < 16; x++) o[x] = S_AIR;
             }
@@ -6107,7 +6183,7 @@ static Decor *decorate(Chunk *const *nb) {
         }
     int n[10] = {}, all = 0;
 #define DIRTY for (int w = 0; w < LEN(dc->dirty); w++) for (u64 m = dc->dirty[w]; m; m &= m - 1)
-#define WHERE int c = w * 64 + __builtin_ctzll(m), x = c % DW, z = c / DW % DW, y = c / DL, k = z / 16 * 3 + x / 16; if (y < nb[k]->top ? nb[k]->b[y << 8 | (z & 15) << 4 | (x & 15)] == dc->b[c] : dc->b[c] == S_AIR) continue
+#define WHERE int c = w * 64 + __builtin_ctzll(m), x = c % DW, z = c / DW % DW, y = c / DL, k = z / 16 * 3 + x / 16; if (at(nb[k], x & 15, y + MINY, z & 15) == dc->b[c]) continue
     DIRTY {
         WHERE;
         n[k + 1]++, all++;
@@ -6134,10 +6210,7 @@ static int rank(int st) {
 static Chunk *assemble(const Chunk *raw, Decor *const *nb) {
     static _Thread_local u64 hit[CELLS / 64];
     static const u8 order[9] = {4, 1, 3, 5, 7, 0, 2, 6, 8};
-    Chunk *c = xalloc(sizeof *c + HEIGHT * 512ul);
-    memcpy(c, raw, sizeof *c + raw->top * 512ul);
-    for (int i = raw->top * 256; i < CELLS; i++) c->b[i] = S_AIR;
-    atomic_init(&c->refs, 1);
+    Flat *c = chunk_flat(raw, HEIGHT);
     memset(hit, 0, sizeof hit);
     for (int i = 0; i < 9; i++) {
         const Decor *d = nb[order[i]];
@@ -6159,7 +6232,7 @@ static Chunk *assemble(const Chunk *raw, Decor *const *nb) {
             if (((g && g <= G_CARPET && g != G_LILY) || g == G_SNOW) && blk[state_blk[c->b[at - 256]]].flags & (F_AIR | F_WATER | F_LAVA) && !state_is(c->b[at], "half", "upper")) c->b[at] = S_AIR;
         }
     }
-    return realloc(c, sizeof *c + c->top * 512ul) ?: c;
+    return chunk_pack(c);
 }
 
 static u32 tints[LEN(W.biome)][4];
@@ -6391,8 +6464,8 @@ static _Thread_local Area area;
 static void thread_free(void) {
     for (int i = 0; i < T.ncache; i++) free(T.c[i].b);
     if (T.mem) munmap(T.mem, ARENA_FLOATS * 4ul);
-    free(T.c), free(gen), free(area.st), free(area.sky), free(area.blk), free(area.queue), free(area.v[0]), free(area.v[1]);
-    T = (Ctx){}, gen = nullptr, area = (Area){};
+    free(T.c), free(gen), free(dc), free(area.st), free(area.sky), free(area.blk), free(area.queue), free(area.v[0]), free(area.v[1]);
+    T = (Ctx){}, gen = nullptr, dc = nullptr, area = (Area){};
 }
 
 static Mesh *mesh_build(Chunk *const nb[9]) {
@@ -6414,10 +6487,9 @@ static Mesh *mesh_build(Chunk *const nb[9]) {
         for (int y = 0; y < nb[i]->top; y++)
             for (int z = 0; z < 16; z++) {
                 u16 *o = a->st + (y + 1) * AL + (oz + z) * AW + ox;
-                const u16 *s = nb[i]->b + (y << 8 | z << 4);
-                memcpy(o, s, 32);
+                chunk_row(nb[i], y << 8 | z << 4, o);
                 for (int x = 0; x < 16; x++)
-                    if (s[x] != last) state_get(last = s[x]);
+                    if (o[x] != last) state_get(last = o[x]);
             }
     }
     for (int y = 1; y < h + 3; y++)
@@ -6439,7 +6511,7 @@ static Mesh *mesh_build(Chunk *const nb[9]) {
         }
     for (int y = 0; y < me->top; y++)
         for (int i = 0; i < 256; i++) {
-            int s = me->b[y << 8 | i], c = (y + 1) * AL + ((i >> 4) + 17) * AW + (i & 15) + 17, hid = 0;
+            int c = (y + 1) * AL + ((i >> 4) + 17) * AW + (i & 15) + 17, s = a->st[c], hid = 0;
             const Blk *b = blk + state_blk[s];
             if (b->flags & F_AIR) continue;
             for (int d = 0; d < 6; d++) {
@@ -7299,7 +7371,7 @@ typedef struct {
     void (*quit)(void);
 } Gpu;
 
-enum { BLOCK_QUADS = 1 << 20, DRAW_QUADS = 1 << 16, BLOCKS_MAX = 32, UPLOAD_MAX = 32 << 20, UI_MAX = 1 << 16 };
+enum { BLOCK_QUADS = 1 << 20, DRAW_QUADS = 1 << 16, BLOCKS_MAX = 32, UPLOAD_MAX = 8 << 20, UI_MAX = 1 << 16 };
 enum { P_SKY, P_SOLID, P_TRANS, P_UI, P_CROSS, P_PANO, P_BLUR, PIPES };
 static const char *const PIPE[] = {"#define SKY\n", "", "", "#define UI\n", "#define UI\n", "#define PANO\n", "#define BLUR\n"};
 
@@ -7439,9 +7511,13 @@ static void gl_draw(const Frame *f) {
         const Upload *u = f->up + i;
         if (!gl.block[u->block]) {
             glCreateBuffers(1, gl.block + u->block);
-            glNamedBufferStorage(gl.block[u->block], BLOCK_QUADS * 4 * sizeof(Vtx), nullptr, GL_DYNAMIC_STORAGE_BIT);
+            glNamedBufferStorage(gl.block[u->block], BLOCK_QUADS * 4 * sizeof(Vtx), nullptr, 0);
         }
-        glNamedBufferSubData(gl.block[u->block], u->first * 4 * sizeof(Vtx), u->n * 4 * sizeof(Vtx), u->v);
+        GLuint b;
+        glCreateBuffers(1, &b);
+        glNamedBufferStorage(b, u->n * 4 * sizeof(Vtx), u->v, 0);
+        glCopyNamedBufferSubData(b, gl.block[u->block], 0, u->first * 4 * sizeof(Vtx), u->n * 4 * sizeof(Vtx));
+        glDeleteBuffers(1, &b);
     }
     for (int i = 0; i < f->npatch; i++) gl_layer(f->patch[i].layer, f->patch[i].px);
     for (const Cell *c = f->cell; c < f->cell + f->ncell; c++) glTextureSubImage3D(gl.gui, 0, c->x, c->y, c->layer, c->n, c->n, 1, GL_RGBA, GL_UNSIGNED_BYTE, c->px);
@@ -7525,7 +7601,7 @@ static void gl_quit(void) {
 static const Gpu GL = {"OpenGL", gl_init, gl_draw, gl_quit};
 
 #ifdef WHISKER_VULKAN
-enum { FRAMES = 2, SWAP_MAX = 8, UBO_AT = 0, UI_AT = 1024, STAGE_AT = UI_AT + UI_MAX * 16, STAGE_SIZE = STAGE_AT + UPLOAD_MAX + (12 << 20) };
+enum { FRAMES = 2, SWAP_MAX = 8, UBO_AT = 0, UI_AT = 1024, STAGE_AT = UI_AT + UI_MAX * 16 };
 
 typedef struct {
     VkImage img;
@@ -7563,6 +7639,7 @@ static struct {
         VkSemaphore ready;
         VkDescriptorSet set[2];
         Buf buf;
+        size_t size;
     } fr[FRAMES];
     Buf ibo, block[BLOCKS_MAX];
     Img tex, gui, color[2], depth;
@@ -7720,6 +7797,15 @@ static void vk_layer(VkCommandBuffer c, Buf *b, size_t *at, int layer, const u8 
     *at += TEX * TEX * 6;
 }
 
+static void vk_stage(int i, size_t need) {
+    typeof(vk.fr[0]) *f = vk.fr + i;
+    if (f->size >= need) return;
+    if (f->size) vk_free_buffer(&f->buf);
+    f->buf = vk_buffer(f->size = need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    VkDescriptorBufferInfo b = {f->buf.b, UBO_AT, sizeof(Uni)};
+    for (int k = 0; k < 2; k++) vkUpdateDescriptorSets(vk.dev, 1, &(VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &b}, 0, nullptr);
+}
+
 static bool vk_init(GLFWwindow *win) {
     memset(&vk, 0, sizeof vk);
     vk.win = win;
@@ -7781,10 +7867,8 @@ static bool vk_init(GLFWwindow *win) {
         vk_ok(vkCreateFence(vk.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}, nullptr, &f->fence), "fence");
         vk_ok(vkCreateSemaphore(vk.dev, &(VkSemaphoreCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, nullptr, &f->ready), "semaphore");
         vk_ok(vkAllocateDescriptorSets(vk.dev, &(VkDescriptorSetAllocateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = vk.dpool, .descriptorSetCount = 2, .pSetLayouts = (VkDescriptorSetLayout[]){vk.set_layout, vk.set_layout}}, f->set), "descriptor set");
-        f->buf = vk_buffer(STAGE_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-        VkDescriptorBufferInfo bi = {f->buf.b, UBO_AT, sizeof(Uni)};
+        vk_stage(i, STAGE_AT);
         for (int k = 0; k < 2; k++) {
-            vkUpdateDescriptorSets(vk.dev, 1, &(VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi}, 0, nullptr);
             vk_bind(f->set[k], 1, vk.sampler, vk.tex.view), vk_bind(f->set[k], 2, vk.smooth, vk.gui.view);
         }
     }
@@ -7792,18 +7876,18 @@ static bool vk_init(GLFWwindow *win) {
     size_t at = 0, idx = DRAW_QUADS * 24ul;
     vk_begin(c);
     vk_barrier(c, vk.tex.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    for (int i = 0; i < ntex; i++) vk_layer(c, &vk.fr[0].buf, &at, i, texels[i]);
     size_t size = gui.layers * GTEX * GTEX * 4ul;
-    Buf g = vk_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-    memcpy(g.map, gui.px, size);
+    Buf g = vk_buffer(size + ntex * TEX * TEX * 6ul + idx, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    memcpy(g.map, gui.px, at = size);
+    for (int i = 0; i < ntex; i++) vk_layer(c, &g, &at, i, texels[i]);
     free(gui.px), gui.px = nullptr;
     vk_barrier(c, vk.gui.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     vkCmdCopyBufferToImage(c, g.b, vk.gui.img, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, gui.layers}, .imageExtent = {GTEX, GTEX, 1}});
     u32 *x = quad_indices();
     vk.ibo = vk_buffer(idx, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-    memcpy(vk.fr[0].buf.map + at, x, idx);
+    memcpy(g.map + at, x, idx);
     free(x);
-    vkCmdCopyBuffer(c, vk.fr[0].buf.b, vk.ibo.b, 1, &(VkBufferCopy){at, 0, idx});
+    vkCmdCopyBuffer(c, g.b, vk.ibo.b, 1, &(VkBufferCopy){at, 0, idx});
     vk_sync(c);
     vk_ok(vkEndCommandBuffer(c), "end");
     vk_ok(vkQueueSubmit(vk.queue, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c}, nullptr), "submit");
@@ -7854,6 +7938,10 @@ static void vk_draw(const Frame *f) {
         }
         vk_ok(q, "acquire");
     }
+    size_t need = STAGE_AT + f->npatch * TEX * TEX * 6ul;
+    for (int i = 0; i < f->nup; i++) need += f->up[i].n * 4ul * sizeof(Vtx);
+    for (int i = 0; i < f->ncell; i++) need += f->cell[i].n * f->cell[i].n * 4ul;
+    vk_stage(vk.cur, need);
     vk_ok(vkResetFences(vk.dev, 1, &r->fence), "reset");
     vk_begin(c);
     memcpy(r->buf.map + UBO_AT, &f->u, sizeof f->u);
@@ -7979,7 +8067,7 @@ static struct {
     Mesh *up[256];
     int nup;
     char dir[600];
-    bool open;
+    bool open, lean;
 } world;
 
 static struct {
@@ -8045,14 +8133,15 @@ static bool write_file(const char *path, const void *d, size_t n) {
 static void chunk_save(Slot *s) {
     if (!s->edited || !s->c) return;
     char *p = chunk_path(s->cx, s->cz);
-    s->edited = !write_file(p, s->c, sizeof *s->c + s->c->top * 512ul);
-    free(p);
+    Flat *f = chunk_flat(s->c, s->c->top);
+    s->edited = !write_file(p, f, sizeof *f + f->top * 512ul);
+    free(f), free(p);
 }
 
 static Chunk *chunk_load(int cx, int cz) {
     char *p = chunk_path(cx, cz);
     size_t n;
-    Chunk *c = (Chunk *)slurp(p, &n);
+    Flat *c = (Flat *)slurp(p, &n);
     free(p);
     if (!c) return nullptr;
     bool ok = n >= sizeof *c && c->cx == cx && c->cz == cz && c->top >= 0 && c->top <= HEIGHT && n == sizeof *c + c->top * 512ul;
@@ -8062,8 +8151,7 @@ static Chunk *chunk_load(int cx, int cz) {
         fprintf(stderr, "whisker: chunk %d,%d is damaged and was generated again\n", cx, cz);
         return free(c), nullptr;
     }
-    atomic_init(&c->refs, 1);
-    return c;
+    return chunk_pack(c);
 }
 
 static void finish(Task *t) {
@@ -8180,6 +8268,18 @@ static void want_chunk(Slot *s) {
     submit(&t->j);
 }
 
+static void world_lean(void) {
+    world.lean = true;
+    for (int i = 0; i < GRID * GRID; i++) {
+        Slot *s = world.s + i;
+        if (!s->live) continue;
+        bool all = true;
+        for (int k = 0; k < 9; k++) all &= chunk_at(s->cx + k % 3 - 1, s->cz + k / 3 - 1) != nullptr;
+        if (s->c) chunk_drop(s->raw), s->raw = nullptr;
+        if (all) decor_drop(s->deco), s->deco = nullptr;
+    }
+}
+
 static void world_stream(int px, int pz) {
     int cx = px >> 4, cz = pz >> 4, r = world.rd, limit = pool.n * 3;
     for (int i = 0; i < GRID * GRID; i++) {
@@ -8202,6 +8302,8 @@ static void world_stream(int px, int pz) {
             submit(&t->j);
         }
     }
+    if (atomic_load(&world.flying)) world.lean = false;
+    else if (!world.lean) world_lean();
 }
 
 static int world_uploads(Upload *out) {
@@ -8215,7 +8317,7 @@ static int world_uploads(Upload *out) {
         if (s->live && s->cx == m->cx && s->cz == m->cz) {
             slot_unmesh(s);
             s->top = m->top;
-            if (q && q * 64ul <= UPLOAD_MAX && heap_take(q, &s->block, &s->first)) {
+            if (q && heap_take(q, &s->block, &s->first)) {
                 s->nsolid = m->nsolid / 4, s->ntrans = m->ntrans / 4;
                 out[n++] = (Upload){s->block, s->first, q, m->v};
                 bytes += q * 64ul;
@@ -8235,17 +8337,14 @@ static void set_block(int x, int y, int z, int st) {
     Slot *s = slot(x >> 4, z >> 4);
     if ((unsigned)(y - MINY) >= HEIGHT || !chunk_at(x >> 4, z >> 4)) return;
     int top = MAX(s->c->top, y - MINY + 1), i = (z & 15) << 4 | (x & 15);
-    Chunk *c = xalloc(sizeof *c + top * 512ul);
-    memcpy(c, s->c, sizeof *c + s->c->top * 512ul);
-    for (int k = c->top * 256; k < top * 256; k++) c->b[k] = S_AIR;
-    atomic_init(&c->refs, 1);
+    Flat *c = chunk_flat(s->c, top);
     c->top = top;
     c->b[(y - MINY) << 8 | i] = st;
     int h = MAX(c->height[i], y - MINY);
     while (h >= 0 && c->b[h << 8 | i] == S_AIR) h--;
     c->height[i] = h;
     chunk_drop(s->c);
-    s->c = c, s->edited = true;
+    s->c = chunk_pack(c), s->edited = true;
     for (int k = 0; k < 9; k++) {
         Slot *n = slot((x >> 4) + k % 3 - 1, (z >> 4) + k / 3 - 1);
         if (n->live) n->ver++;
@@ -9054,6 +9153,7 @@ static void spawn_find(void) {
     }
     hunt = (typeof(hunt)){.x = x >> 4, .z = z >> 4, .sz = -1};
     me.pos[0] = hunt.x * 16 + 8.5, me.pos[2] = hunt.z * 16 + 8.5;
+    thread_free();
 }
 
 static bool spawn_column(int x, int z, int *o) {
@@ -10199,7 +10299,7 @@ static void sound_tick(bool paused) {
             play_sound(in ? "ambient.underwater.enter" : "ambient.underwater.exit", C_AMBIENT, 1, 1, nullptr);
             if (in && !loop && (loop = play_sound("ambient.underwater.loop", C_AMBIENT, 1, 1, nullptr))) alSourcei(loop->src, AL_LOOPING, 1), snd.fade = 0;
         }
-        float r = rand() / (RAND_MAX + 1.f);
+        float r = rand() / (RAND_MAX + 1.);
         for (int i = 0; in && i < LEN(deep); i++)
             if (r < deep[i].below) {
                 play_sound(deep[i].name, C_AMBIENT, 1, 1, nullptr);
@@ -10622,7 +10722,7 @@ static u64 sums[81];
 
 static u64 chunk_sum(const Chunk *c) {
     u64 h = 14695981039346656037ull;
-    for (int i = 0; i < c->top * 256; i++) h = (h ^ c->b[i]) * 1099511628211ull;
+    for (int i = 0; i < c->top * 256; i++) h = (h ^ (u64)chunk_get(c, i)) * 1099511628211ull;
     for (int i = 0; i < 256; i++) h = (h ^ c->biome[i]) * 1099511628211ull;
     return h;
 }
@@ -10683,7 +10783,7 @@ static void tests(void) {
     CHECK(same == 81 && all == 0x44d44bc47578d098, "terrain is identical across threads (%016lx)", all);
     int wrong = 0, dark = 0;
     for (int i = 0; i < 81; i++)
-        for (int k = 0; k < 256; k++) wrong += made[i]->b[k] != ST("bedrock"), dark += at(made[i], k & 15, made[i]->height[k] + MINY, k >> 4) == S_AIR;
+        for (int k = 0; k < 256; k++) wrong += chunk_get(made[i], k) != ST("bedrock"), dark += at(made[i], k & 15, made[i]->height[k] + MINY, k >> 4) == S_AIR;
     CHECK(!wrong && !dark, "bedrock floor and heightmaps hold");
     Chunk *nb[9];
     for (int i = 0; i < 9; i++) nb[i] = made[(3 + i / 3) * 9 + 3 + i % 3];
@@ -10703,9 +10803,10 @@ static void tests(void) {
         for (int k = 0; k < 9; k++) de[k] = decked[(z + k / 3 - 2) * 7 + x + k % 3 - 2];
         Chunk *c = assemble(made[z * 9 + x], de);
         for (int k = 0; k < c->top * 256; k++) {
-            const Blk *b = blk + state_blk[c->b[k]];
+            int st = chunk_get(c, k);
+            const Blk *b = blk + state_blk[st];
             for (int w = 0; w < 6; w++) seen[w] += w < 5 ? !strcmp(b->name, what[w]) : !!strstr(b->name, what[w]);
-            lost += b->flags & F_LEAF && state_is(c->b[k], "distance", "7") && state_is(c->b[k], "persistent", "false");
+            lost += b->flags & F_LEAF && state_is(st, "distance", "7") && state_is(st, "persistent", "false");
         }
         chunk_drop(c);
     }
@@ -10733,12 +10834,25 @@ static void tests(void) {
     double peak = me.pos[1];
     for (int i = 0; i < 12; i++) player_tick((Input){.jump = !i}), peak = MAX(peak, me.pos[1]);
     CHECK(fabs(peak - floor_y - 1.2522) < 1e-3, "jump peaks at 1.2522 blocks (%.4f)", peak - floor_y);
-    int gy = floor_y - 1, was = get_block(8, gy, 8);
-    set_block(8, gy + 9, 8, S_STONE), set_block(8, gy, 8, S_AIR);
-    CHECK(was != S_AIR && get_block(8, gy, 8) == S_AIR && get_block(8, gy + 9, 8) == S_STONE, "blocks can be broken and placed");
+    int gx = floor(me.pos[0]), gy = floor_y - 1, gz = floor(me.pos[2]), was = get_block(gx, gy, gz);
+    set_block(gx, gy + 9, gz, S_STONE), set_block(gx, gy, gz, S_AIR);
+    CHECK(was != S_AIR && get_block(gx, gy, gz) == S_AIR && get_block(gx, gy + 9, gz) == S_STONE, "blocks can be broken and placed");
     world_close(), world_open("0", 0);
-    while (!settle(8, 8)) world.seen = world.nup, world_uploaded();
-    CHECK(get_block(8, gy, 8) == S_AIR && get_block(8, gy + 9, 8) == S_STONE, "edits survive a reload");
+    while (!settle(gx, gz)) world.seen = world.nup, world_uploaded();
+    CHECK(get_block(gx, gy, gz) == S_AIR && get_block(gx, gy + 9, gz) == S_STONE, "edits survive a reload");
+    Slot *edited = slot(gx >> 4, gz >> 4);
+    Flat *flat = chunk_flat(edited->c, HEIGHT);
+    Chunk *again = chunk_pack(chunk_flat(edited->c, HEIGHT));
+    same = 0;
+    for (int k = 0; k < CELLS; k++) same += flat->b[k] == at(again, k & 15, (k >> 8) + MINY, k >> 4 & 15) && flat->b[k] == at(edited->c, k & 15, (k >> 8) + MINY, k >> 4 & 15);
+    for (int k = 0; k < 4096; k++) flat->b[k] = k % 300, flat->b[4096 + k] = k % 256, flat->b[8192 + k] = k % 17, flat->b[12288 + k] = k % 16;
+    flat->top = 63;
+    Flat *mixed = xalloc(sizeof *mixed + CELLS * 2ul);
+    memcpy(mixed, flat, sizeof *mixed + CELLS * 2ul);
+    chunk_drop(again), again = chunk_pack(flat);
+    for (int k = 0; k < 63 * 256; k++) same += mixed->b[k] == chunk_get(again, k);
+    CHECK(same == CELLS + 63 * 256, "packed chunks keep every block");
+    chunk_drop(again), free(mixed);
     world_close();
     Save old = {.name = "a / b", .seed = -5, .last = 1ll << 40};
     snprintf(old.dir, sizeof old.dir, "x"), save_write(&old), saves_load();
