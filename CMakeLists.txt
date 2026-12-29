@@ -12,7 +12,7 @@ option(WHISKER_DEV "Let --play start without a session, using files that are alr
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET glfw3 gtk4 libcurl openssl libdeflate libpng libsecret-1 opengl)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET glfw3 gtk4 libcurl openssl libdeflate libpng libsecret-1 opengl openal vorbisfile)
 pkg_check_modules(VK IMPORTED_TARGET vulkan shaderc)
 find_path(VK_HEADERS vulkan/vulkan.h)
 
