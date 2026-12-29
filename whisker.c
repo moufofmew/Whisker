@@ -1652,12 +1652,38 @@ typedef struct { int sx, sy, sz, x, y, z, tx, ty, tz; } Vol;
 static const float GRAD[16][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
                                   {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}, {1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1}};
 
-static void perlin_init(Perlin *p, Rng *r, double freq, float amp, double smear) {
-    p->ox = rdouble(r) * 256, p->oy = rdouble(r) * 256, p->oz = rdouble(r) * 256;
+static u64 jseed(i64 s) { return (s ^ 0x5DEECE66Dull) & 0xffffffffffffull; }
+
+static int jnext(u64 *s, int bits) {
+    *s = (*s * 0x5DEECE66Dull + 11) & 0xffffffffffffull;
+    return (int)(u32)(*s >> (48 - bits));
+}
+
+static int jint(u64 *s, int n) {
+    if (!(n & (n - 1))) return (i64)n * jnext(s, 31) >> 31;
+    for (;;) {
+        int v = jnext(s, 31), r = v % n;
+        if ((i64)v - r + n - 1 <= INT32_MAX) return r;
+    }
+}
+
+static i64 jlong(u64 *s) {
+    u64 hi = (u64)(i64)jnext(s, 32) << 32;
+    return hi + (u64)(i64)jnext(s, 32);
+}
+
+static double jdouble(u64 *s) {
+    i64 hi = (i64)jnext(s, 26) << 27;
+    return (hi + jnext(s, 27)) * 0x1p-53;
+}
+
+static void perlin_init(Perlin *p, Rng *r, u64 *old, double freq, float amp, double smear) {
+    double *at[3] = {&p->ox, &p->oy, &p->oz};
+    for (int i = 0; i < 3; i++) *at[i] = (old ? jdouble(old) : rdouble(r)) * 256;
     p->freq = freq, p->amp = amp, p->smear = smear;
     for (int i = 0; i < 256; i++) p->p[i] = i;
     for (int i = 0; i < 256; i++) {
-        int j = i + rint_(r, 256 - i);
+        int j = i + (old ? jint(old, 256 - i) : rint_(r, 256 - i));
         u8 t = p->p[i];
         p->p[i] = p->p[j], p->p[j] = t;
     }
@@ -1782,6 +1808,7 @@ typedef struct {
     float temp, rain;
     u32 grass, foliage, water, dry, sky, fog;
     u8 mod;
+    bool wet, frozen;
 } Biome;
 
 static struct {
@@ -1802,24 +1829,21 @@ static struct {
     i64 seed;
 } W;
 
-static const Noise *get_noise(const char *id) {
-    id = bare(id);
-    for (int i = 0; i < W.nnoise; i++)
-        if (!strcmp(W.noises[i].k, id)) return &W.noises[i].n;
-    Arena a = nullptr;
-    J *j = jar_json(&a, "data/minecraft/worldgen/noise/%s.json", id);
-    if (!j) die("missing noise %s", id);
+static void noise_build(Noise *o, const J *j, const char *id, i64 seed) {
     int base = jnum(j, "base_octave", 0), cnt = jnum(j, "octave_count", 1), n = 0;
-    double amp = jnum(j, "base_amplitude", 1), am[32], sum = 0, dev = 0;
-    J *m = jget(j, "amplitude_modifiers");
-    if (jget(j, "normalize")) die("noise %s uses unsupported normalization", id);
-    J *it = m ? m->kid : nullptr;
+    double amp = jnum(j, "base_amplitude", 1), am[32], sum = 0, dev = 0, f = pow(2, base);
+    J *m = jget(j, "amplitude_modifiers"), *it = m ? m->kid : nullptr;
+    if (jget(j, "normalize")) die("noise %s uses unsupported normalization", id ? id : "");
     amp *= pow(0.5, -(cnt - 1)) / (pow(0.5, -cnt) - 1);
-    double f = pow(2, base);
-    char *full = fmt("minecraft:%s", id);
-    Rng r = rhash(W.rand, full), a1 = rfork(&r), a2 = rfork(&r);
-    free(full);
-    Noise *o = &W.noises[W.nnoise].n;
+    Rng a[2];
+    u64 old = jseed(seed);
+    i64 fork[2];
+    if (id) {
+        char *full = fmt("minecraft:%s", id);
+        Rng r = rhash(W.rand, full);
+        a[0] = rfork(&r), a[1] = rfork(&r);
+        free(full);
+    } else fork[0] = jlong(&old), fork[1] = jlong(&old);
     o->o = anew(&W.mem, sizeof(Perlin) * cnt * 2);
     for (int i = 0; i < cnt; i++, f *= 2, amp *= 0.5) {
         double mod = m ? it->n : 1;
@@ -1827,10 +1851,14 @@ static const Noise *get_noise(const char *id) {
         if (!mod) continue;
         char s[24];
         snprintf(s, sizeof s, "octave_%d", base + i);
-        Rng s1 = rhash(a1, s), s2 = rhash(a2, s);
+        int code = 0;
+        for (char *c = s; *c; c++) code = (int)((u32)code * 31u + (u8)*c);
         am[n] = amp * mod;
-        perlin_init(o->o + n * 2, &s1, f, 0, 0);
-        perlin_init(o->o + n * 2 + 1, &s2, f * 1.0181268882175227, 0, 0);
+        for (int k = 0; k < 2; k++) {
+            Rng r = id ? rhash(a[k], s) : (Rng){};
+            u64 q = id ? 0 : jseed(code ^ fork[k]);
+            perlin_init(o->o + n * 2 + k, &r, id ? nullptr : &q, k ? f * 1.0181268882175227 : f, 0, 0);
+        }
         sum += fabs(am[n]);
         double d = 0.2702247831245211 * fabs(am[n++]);
         dev += d * d;
@@ -1839,6 +1867,17 @@ static const Noise *get_noise(const char *id) {
     double k = dev ? sum * 0.3333333333333333 / (dev * sqrt(2)) : 0;
     for (int i = 0; i < n * 2; i++) o->o[i].amp = k * am[i / 2];
     o->n = n * 2;
+}
+
+static const Noise *get_noise(const char *id) {
+    id = bare(id);
+    for (int i = 0; i < W.nnoise; i++)
+        if (!strcmp(W.noises[i].k, id)) return &W.noises[i].n;
+    Arena a = nullptr;
+    J *j = jar_json(&a, "data/minecraft/worldgen/noise/%s.json", id);
+    if (!j) die("missing noise %s", id);
+    Noise *o = &W.noises[W.nnoise].n;
+    noise_build(o, j, id, 0);
     W.noises[W.nnoise].k = strcpy(anew(&W.mem, strlen(id) + 1), id);
     afree(&a);
     if (++W.nnoise == LEN(W.noises)) die("too many noises");
@@ -1899,7 +1938,7 @@ static Noise fbm(Rng *r, int oct, double smear, double amp) {
     Noise n = {oct, anew(&W.mem, oct * sizeof(Perlin))};
     amp /= pow(2, oct) - 1;
     double f = 1;
-    for (int i = 0; i < oct; i++, f /= 2, amp *= 2) perlin_init(n.o + i, r, f, amp, smear * f);
+    for (int i = 0; i < oct; i++, f /= 2, amp *= 2) perlin_init(n.o + i, r, nullptr, f, amp, smear * f);
     return n;
 }
 
@@ -2312,6 +2351,7 @@ static int biome_id(const char *id) {
     if (!j || W.nbiome == LEN(W.biome)) die("missing biome %s", id);
     Biome *b = W.biome + W.nbiome;
     snprintf(b->name, sizeof b->name, "%s", id);
+    b->wet = jnum(j, "has_precipitation", 1), b->frozen = js(j, "temperature_modifier") && !strcmp(js(j, "temperature_modifier"), "frozen");
     b->temp = jnum(j, "temperature", 0.5), b->rain = jnum(j, "downfall", 0.5);
     b->grass = hexcol(js(e, "grass_color"), ~0u), b->foliage = hexcol(js(e, "foliage_color"), ~0u), b->dry = hexcol(js(e, "dry_foliage_color"), ~0u);
     b->water = hexcol(js(e, "water_color"), 0x3f76e4);
@@ -2674,7 +2714,7 @@ static void world_init(i64 seed) {
 typedef struct {
     atomic_int refs;
     int cx, cz, top;
-    u8 biome[256];
+    u8 biome[256], quart[6 * 6 * (HEIGHT / 4)];
     short height[256];
     u16 b[];
 } Chunk;
@@ -2705,6 +2745,12 @@ typedef struct Gen {
 
 static u64 lcg(u64 s, i64 a) { return s * (s * 6364136223846793005ull + 1442695040888963407ull) + a; }
 
+static void jitter(const i64 *q, double *o) {
+    u64 s = W.zoom;
+    for (int k = 0; k < 6; k++) s = lcg(s, q[k % 3]);
+    for (int k = 0; k < 3; k++, s = lcg(s, W.zoom)) o[k] = ((((i64)s >> 24) & 1023) / 1024.0 - 0.5) * 0.9;
+}
+
 static void biomes_prepare(Gen *g) {
     enum { QY = HEIGHT / 4 };
     float *save = T.p, *b[6];
@@ -2719,20 +2765,21 @@ static void biomes_prepare(Gen *g) {
         for (int z = 0; z < 6; z++)
             for (int y = 0; y < QY + 2; y++) {
                 i64 q[3] = {(g->bx >> 2) - 1 + x, (MINY >> 2) - 1 + y, (g->bz >> 2) - 1 + z};
-                u64 s = W.zoom;
-                for (int k = 0; k < 6; k++) s = lcg(s, q[k % 3]);
-                for (int k = 0; k < 3; k++, s = lcg(s, W.zoom)) g->jit[x][z][y][k] = ((((i64)s >> 24) & 1023) / 1024.0 - 0.5) * 0.9;
+                jitter(q, g->jit[x][z][y]);
             }
     T.p = save;
 }
 
-static int biome_at(const Gen *g, int x, int y, int z) {
+static int biome_at(const u8 *quart, const Gen *g, int bx, int bz, int x, int y, int z) {
     y = CLAMP(y, MINY, MINY + HEIGHT - 1);
-    int p[3] = {x - 2, y - 2, z - 2}, q[3] = {(p[0] >> 2) - (g->bx >> 2) + 1, (p[1] >> 2) - (MINY >> 2) + 1, (p[2] >> 2) - (g->bz >> 2) + 1}, best = 0;
+    int p[3] = {x - 2, y - 2, z - 2}, q[3] = {(p[0] >> 2) - (bx >> 2) + 1, (p[1] >> 2) - (MINY >> 2) + 1, (p[2] >> 2) - (bz >> 2) + 1}, best = 0;
     double low = INFINITY;
     for (int i = 0; i < 8; i++) {
         int o[3] = {i >> 2, i >> 1 & 1, i & 1};
-        const double *j = g->jit[q[0] + o[0]][q[2] + o[2]][q[1] + o[1]];
+        double own[3];
+        const double *j = own;
+        if (g) j = g->jit[q[0] + o[0]][q[2] + o[2]][q[1] + o[1]];
+        else jitter((i64[]){(p[0] >> 2) + o[0], (p[1] >> 2) + o[1], (p[2] >> 2) + o[2]}, own);
         double s = 0;
         for (int k = 2; k >= 0; k--) {
             double d = (p[k] & 3) / 4.0 - o[k] + j[k];
@@ -2741,7 +2788,7 @@ static int biome_at(const Gen *g, int x, int y, int z) {
         if (s < low) low = s, best = i;
     }
     int qy = CLAMP(q[1] + (best >> 1 & 1) - 1, 0, HEIGHT / 4 - 1);
-    return g->quart[qy + ((q[2] + (best & 1)) + (q[0] + (best >> 2)) * 6) * (HEIGHT / 4)];
+    return quart[qy + ((q[2] + (best & 1)) + (q[0] + (best >> 2)) * 6) * (HEIGHT / 4)];
 }
 
 static int fldiv(int a, int b) { return (a - ((a % b) + b) % b) / b; }
@@ -2866,7 +2913,7 @@ static bool holds(Gen *g, const Rule *r) {
     bool v = false;
     switch (r->op) {
     case C_BIOME: {
-        int b = biome_at(g, g->x, g->y, g->z);
+        int b = biome_at(g->quart, g, g->bx, g->bz, g->x, g->y, g->z);
         v = r->biomes[b >> 6] >> (b & 63) & 1;
         break;
     }
@@ -2939,26 +2986,6 @@ static void badlands_pillar(u16 *col, int *top, int x, int z) {
 
 static float msin(double x) { return x < 0 ? -sines[(i64)(-x * 10430.378350470453 + 0.5) & 65535] : sines[(i64)(x * 10430.378350470453 + 0.5) & 65535]; }
 static float mcos(double x) { return sines[(i64)(fabs(x) * 10430.378350470453 + 16384 + 0.5) & 65535]; }
-
-static u64 jseed(i64 s) { return (s ^ 0x5DEECE66Dull) & 0xffffffffffffull; }
-
-static int jnext(u64 *s, int bits) {
-    *s = (*s * 0x5DEECE66Dull + 11) & 0xffffffffffffull;
-    return (int)(u32)(*s >> (48 - bits));
-}
-
-static int jint(u64 *s, int n) {
-    if (!(n & (n - 1))) return (i64)n * jnext(s, 31) >> 31;
-    for (;;) {
-        int v = jnext(s, 31), r = v % n;
-        if ((i64)v - r + n - 1 <= INT32_MAX) return r;
-    }
-}
-
-static i64 jlong(u64 *s) {
-    u64 hi = (u64)(i64)jnext(s, 32) << 32;
-    return hi + (u64)(i64)jnext(s, 32);
-}
 
 static float jfloat(u64 *s) { return jnext(s, 24) * 0x1p-24f; }
 static float jrange(u64 *s, float lo, float hi) { return jfloat(s) * (hi - lo) + lo; }
@@ -3125,6 +3152,7 @@ static Chunk *generate(int cx, int cz) {
     Chunk *c = xalloc(sizeof *c + cap * 512ul);
     atomic_init(&c->refs, 1);
     c->cx = cx, c->cz = cz;
+    memcpy(c->quart, g->quart, sizeof c->quart);
     for (int i = 0; i < cap * 256; i++) c->b[i] = S_AIR;
 #define TOP(a, b) top[MIN(MAX(a, 0), 15) * 16 + MIN(MAX(b, 0), 15)]
     for (int x = 0; x < 16; x++)
@@ -3133,7 +3161,7 @@ static Chunk *generate(int cx, int cz) {
             u16 *col = raw + i * HEIGHT;
             g->x = g->bx + x, g->z = g->bz + z;
             g->xz = ++stamp, g->yy = ++stamp;
-            int bio = biome_at(g, g->x, MINY + t + 1, g->z);
+            int bio = biome_at(g->quart, g, g->bx, g->bz, g->x, MINY + t + 1, g->z);
             c->biome[z << 4 | x] = bio;
             g->gradx = TOP(x + 1, z) - TOP(x - 1, z), g->gradz = TOP(x, z + 1) - TOP(x, z - 1);
             if (!strcmp(W.biome[bio].name, "eroded_badlands")) badlands_pillar(col, &t, g->x, g->z);
@@ -3184,6 +3212,7 @@ static Chunk *generate(int cx, int cz) {
 
 enum { TEX = 32, MIPS = 6, GLYPH = 2, SUN = GLYPH + 256, CLOUD = SUN + 9, BLOCKTEX = CLOUD + 64, MAXTEX = 2048 };
 enum { DOWN, UP, NORTH, SOUTH, WEST, EAST };
+enum { PH_MOTION = 64, PH_FLUID = 128, PH_SOLID = 256, PH_SOURCE = 512, PH_WATER = 1024 };
 
 static const signed char FACING[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
 static const float SHADE[6] = {.5f, 1, .8f, .8f, .6f, .6f};
@@ -3225,6 +3254,7 @@ static struct {
     pthread_mutex_t lock;
     Arena mem;
     u8 *op, *emit, *cover, *fluid, *full, *solid;
+    u16 *phys;
 } model = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static int tex_find(const char *id) {
@@ -3528,6 +3558,13 @@ static State *state_bake(int st) {
     model.cover[st] = b->flags & F_NOOCC ? 0 : cover;
     model.op[st] = model.solid[st] ? 15 : model.fluid[st] || b->flags & F_LEAF || (cover == 63 && !glass) ? 1 : 0;
     model.emit[st] = emission(st);
+    float lo[3] = {1, 1, 1}, hi[3] = {};
+    for (int i = 0; i < s->nbox; i++)
+        for (int k = 0; k < 3; k++) lo[k] = MIN(lo[k], s->box[i][k]), hi[k] = MAX(hi[k], s->box[i][k + 3]);
+    bool hard = s->nbox && !(b->flags & (F_NOCOL | F_AIR)) && (hi[1] - lo[1] >= 1 || hi[0] - lo[0] + hi[1] - lo[1] + hi[2] - lo[2] >= 2.1875f) && strcmp(b->name, "snow") && strcmp(b->name, "big_dripleaf");
+    bool level0 = model.fluid[st] && (prop_index(b, "level", 5) < 0 || state_is(st, "level", "0"));
+    model.phys[st] = (b->flags & F_NOCOL ? 0 : cover) | (hard && strcmp(b->name, "bamboo_sapling") ? PH_MOTION : 0) | (model.fluid[st] ? PH_FLUID : 0) | (hard ? PH_SOLID : 0) | (level0 ? PH_SOURCE : 0) |
+                     (model.fluid[st] == 1 ? PH_WATER : 0);
     afree(&a);
     atomic_store(model.s + st, s);
     pthread_mutex_unlock(&model.lock);
@@ -3543,6 +3580,2508 @@ static void models_init(void) {
     model.s = xalloc(nstates * sizeof *model.s);
     u8 **t[] = {&model.op, &model.emit, &model.cover, &model.fluid, &model.full, &model.solid};
     for (int i = 0; i < LEN(t); i++) *t[i] = xalloc(nstates);
+    model.phys = xalloc(nstates * sizeof *model.phys);
+}
+
+typedef struct { int x, y, z; } P3;
+
+typedef struct N {
+    u8 op;
+    int i[10];
+    float f[4];
+    double d[3];
+    const u64 *set, *set2;
+    struct N *k[8], *kid, *next;
+    Noise ns[2];
+} N;
+
+typedef struct { u32 at; u16 st; } Edit;
+
+typedef struct {
+    atomic_int refs;
+    int from[10];
+    Edit e[];
+} Decor;
+
+enum { DW = 48, DL = DW * DW, SETMAX = 1 << 13 };
+enum { H_WORLD_WG, H_FLOOR_WG, H_WORLD, H_FLOOR, H_MOTION, H_NOLEAF };
+
+typedef struct {
+    int n;
+    P3 p[SETMAX];
+    u16 h[SETMAX * 2];
+} PSet;
+
+typedef struct {
+    Rng r;
+    double spare;
+    bool has;
+    int cx, cz, ox, oz;
+    const Chunk *nb[9];
+    short h[6][DL];
+    u16 b[DL * HEIGHT];
+    u64 dirty[DL * HEIGHT / 64];
+    PSet logs, leaves, roots, extra;
+    P3 list[3][SETMAX], ends[256];
+    int nlist[3], nend, endr[256];
+    bool endw[256];
+} Dec;
+
+static _Thread_local Dec *dc;
+
+#define KEEP(X) X(snow) X(ice) X(vine) X(podzol) X(bamboo) X(cocoa) X(bee_nest) X(creaking_heart) X(pale_hanging_moss) X(pale_moss_carpet) X(shelf_mushroom) X(cave_air) \
+    X(mossy_cobblestone) X(cobblestone) X(chest) X(spawner) X(big_dripleaf) X(big_dripleaf_stem) X(frosted_ice) X(magma_block)
+#define X(n) static u16 n##_;
+KEEP(X)
+#undef X
+
+static struct {
+    N *feat[320], *placed[320];
+    char *fname[320], *pname[320];
+    int nfeat, nplaced, nstep[12], missing;
+    struct { N *p; u64 in[2]; } step[12][320];
+    Perlin temp, info, frozen[3];
+} F;
+
+static struct { char k[64]; u64 b[22]; } tags[192];
+static int ntags;
+
+static bool has(const u64 *set, int st) { return set[state_blk[st] >> 6] >> (state_blk[st] & 63) & 1; }
+static bool is(int a, int b) { return state_blk[a] == state_blk[b]; }
+static bool air(int st) { return blk[state_blk[st]].flags & F_AIR; }
+
+static const u64 *tag(const char *id) {
+    id = bare(id);
+    for (int i = 0; i < ntags; i++)
+        if (!strcmp(tags[i].k, id)) return tags[i].b;
+    if (ntags == LEN(tags)) die("too many block tags");
+    int at = ntags++;
+    snprintf(tags[at].k, sizeof tags[at].k, "%s", id);
+    Arena a = nullptr;
+    J *j = jar_json(&a, "data/minecraft/tags/block/%s.json", id);
+    if (!j) die("missing block tag %s", id);
+    for (J *v = jget(j, "values")->kid; v; v = v->next) {
+        const char *s = v->t == 's' ? v->s : js(v, "id");
+        const Blk *b = *s == '#' ? nullptr : block(s);
+        if (*s == '#') {
+            const u64 *o = tag(s + 1);
+            for (int i = 0; i < 22; i++) tags[at].b[i] |= o[i];
+        } else if (b) tags[at].b[(b - blk) >> 6] |= 1ull << ((b - blk) & 63);
+    }
+    afree(&a);
+    return tags[at].b;
+}
+
+static const u64 *set_of(const J *j) {
+    if (!j) return nullptr;
+    if (j->t == 's' && *j->s == '#') return tag(j->s + 1);
+    u64 *o = anew(&W.mem, 22 * 8);
+    memset(o, 0, 22 * 8);
+    for (const J *v = j->t == '[' ? j->kid : j; v; v = j->t == '[' ? v->next : nullptr) {
+        const Blk *b = block(v->s);
+        if (!b) die("unknown block %s", v->s);
+        o[(b - blk) >> 6] |= 1ull << ((b - blk) & 63);
+    }
+    return o;
+}
+
+static int put_prop(int st, const char *k, int v) {
+    const Blk *b = blk + state_blk[st];
+    int p = prop_index(b, k, strlen(k)), m = 1;
+    if (p < 0 || v < 0 || v >= b->nval[p]) return st;
+    for (int q = b->nprop - 1; q > p; q--) m *= b->nval[q];
+    return st + (v - state_val(b, st, p)) * m;
+}
+
+static int with(int st, const char *k, const char *v) {
+    const Blk *b = blk + state_blk[st];
+    int p = prop_index(b, k, strlen(k));
+    return p < 0 ? st : put_prop(st, k, val_index(b, p, v, strlen(v)));
+}
+
+static const char *const SIDE[6] = {"down", "up", "north", "south", "west", "east"};
+static const u8 FLAT[4] = {NORTH, EAST, SOUTH, WEST};
+
+static int turn(int d) { return d == NORTH ? EAST : d == EAST ? SOUTH : d == SOUTH ? WEST : NORTH; }
+static int axis_of(int st, int d) { return with(st, "axis", d < 2 ? "y" : d < 4 ? "z" : "x"); }
+static P3 go(P3 p, int d, int n) { return (P3){p.x + FACING[d][0] * n, p.y + FACING[d][1] * n, p.z + FACING[d][2] * n}; }
+static P3 off(P3 p, int x, int y, int z) { return (P3){p.x + x, p.y + y, p.z + z}; }
+
+static int dnext(int bits) { return (int)(u32)(rlong(&dc->r) >> (64 - bits)); }
+
+static int dint(int n) {
+    if (!(n & (n - 1))) return (i64)n * dnext(31) >> 31;
+    for (;;) {
+        int v = dnext(31), r = v % n;
+        if ((i64)v - r + n - 1 <= INT32_MAX) return r;
+    }
+}
+
+static i64 dlong(void) {
+    u64 hi = (u64)(i64)dnext(32) << 32;
+    return hi + (u64)(i64)dnext(32);
+}
+
+static float dfloat(void) { return dnext(24) * 0x1p-24f; }
+static bool dbool(void) { return dnext(1); }
+static int drange(int a, int b) { return dint(b - a + 1) + a; }
+
+static double ddouble(void) {
+    i64 hi = (i64)dnext(26) << 27;
+    return (hi + dnext(27)) * 0x1p-53;
+}
+
+static double dnormal(void) {
+    if (dc->has) return dc->has = false, dc->spare;
+    double a, b, s;
+    do a = 2 * ddouble() - 1, b = 2 * ddouble() - 1, s = a * a + b * b;
+    while (s >= 1 || s == 0);
+    s = sqrt(-2 * log(s) / s);
+    dc->spare = b * s, dc->has = true;
+    return a * s;
+}
+
+static void shuffle(P3 *p, int n) {
+    for (int i = n; i > 1; i--) {
+        int k = dint(i);
+        P3 t = p[i - 1];
+        p[i - 1] = p[k], p[k] = t;
+    }
+}
+
+static int dirs_shuffled(int *o, int mask) {
+    int n = 0;
+    for (int i = 0; i < 6; i++)
+        if (mask >> i & 1) o[n++] = i;
+    for (int i = n; i > 1; i--) {
+        int k = dint(i), t = o[i - 1];
+        o[i - 1] = o[k], o[k] = t;
+    }
+    return n;
+}
+
+static float simplex(const Perlin *p, double x, double y) {
+    const double f = 0.5 * (sqrt(3) - 1), g = (3 - sqrt(3)) / 6;
+    int i = floor(x + (x + y) * f), j = floor(y + (x + y) * f);
+    double t = (i + j) * g, X = x - (i - t), Y = y - (j - t), s = 0;
+    int a = X > Y;
+    double c[3][2] = {{X, Y}, {X - a + g, Y - !a + g}, {X - 1 + 2 * g, Y - 1 + 2 * g}};
+    int h[3] = {P((i & 255) + P(j)), P((i & 255) + a + P((j & 255) + !a)), P((i & 255) + 1 + P((j & 255) + 1))};
+    for (int k = 0; k < 3; k++) {
+        double r = 0.5 - c[k][0] * c[k][0] - c[k][1] * c[k][1];
+        if (r >= 0) r *= r, s += r * r * (GRAD[h[k] % 12][0] * c[k][0] + GRAD[h[k] % 12][1] * c[k][1]);
+    }
+    return 70.0 * s;
+}
+
+static bool inside(P3 p) { return (unsigned)(p.x - dc->ox) < DW && (unsigned)(p.z - dc->oz) < DW && (unsigned)(p.y - MINY) < HEIGHT; }
+static int cell(P3 p) { return (p.y - MINY) * DL + (p.z - dc->oz) * DW + p.x - dc->ox; }
+static int get(P3 p) { return inside(p) ? dc->b[cell(p)] : S_AIR; }
+static int phys(int st) { return state_get(st), model.phys[st]; }
+static int top_at(int t, int x, int z) { return dc->h[t][CLAMP(z - dc->oz, 0, DW - 1) * DW + CLAMP(x - dc->ox, 0, DW - 1)]; }
+
+static bool counts(int t, int st) {
+    int p = phys(st);
+    if (t == H_WORLD || t == H_WORLD_WG) return !air(st);
+    if (t == H_FLOOR || t == H_FLOOR_WG) return p & PH_MOTION;
+    return p & (PH_MOTION | PH_FLUID) && !(t == H_NOLEAF && blk[state_blk[st]].flags & F_LEAF);
+}
+
+static void set(P3 p, int st) {
+    if (!inside(p)) return;
+    int c = cell(p), i = c % DL;
+    if (dc->b[c] == st) return;
+    dc->b[c] = st, dc->dirty[c >> 6] |= 1ull << (c & 63);
+    for (int t = H_WORLD; t <= H_NOLEAF; t++) {
+        short *h = dc->h[t] + i;
+        if (p.y < *h - 1) continue;
+        if (counts(t, st)) *h = p.y + 1;
+        else if (p.y == *h - 1)
+            while (*h > MINY && !counts(t, dc->b[(*h - 1 - MINY) * DL + i])) --*h;
+    }
+}
+
+static bool empty(P3 p) { return air(get(p)); }
+static bool sturdy(int st, int d) { return phys(st) >> d & 1 && !(blk[state_blk[st]].flags & F_LEAF); }
+static bool attach(int st, int d) { return phys(st) >> d & 1; }
+static bool solid(int st) { return phys(st) & PH_SOLID; }
+static bool source(int st) { return phys(st) & PH_SOURCE; }
+static bool watery(int st) { return phys(st) & PH_WATER; }
+
+static bool centre(int st, int d) {
+    if (sturdy(st, d)) return true;
+    const State *s = state_get(st);
+    if (blk[state_blk[st]].flags & (F_NOCOL | F_LEAF)) return false;
+    for (int i = 0; i < s->nbox; i++) {
+        const float *b = s->box[i];
+        if ((d == UP ? b[4] >= 1 : b[1] <= 0) && b[0] <= .4375f && b[2] <= .4375f && b[3] >= .5625f && b[5] >= .5625f) return true;
+    }
+    return false;
+}
+
+static int biome_near(P3 p) {
+    int k = (CLAMP((p.z >> 4) - dc->cz, -1, 1) + 1) * 3 + CLAMP((p.x >> 4) - dc->cx, -1, 1) + 1;
+    const Chunk *c = dc->nb[k];
+    p.x = CLAMP(p.x, c->cx * 16, c->cx * 16 + 15), p.z = CLAMP(p.z, c->cz * 16, c->cz * 16 + 15);
+    return biome_at(c->quart, nullptr, c->cx * 16, c->cz * 16, p.x, p.y, p.z);
+}
+
+static float temperature(int bio, P3 p) {
+    const Biome *b = W.biome + bio;
+    float t = b->temp;
+    if (b->frozen) {
+        float s = 0;
+        for (int i = 0; i < 3; i++) s += simplex(F.frozen + i, p.x * 0.05 * F.frozen[i].freq, p.z * 0.05 * F.frozen[i].freq) * F.frozen[i].amp;
+        if ((double)(s * 7.0f) + (double)simplex(&F.info, p.x * 0.2, p.z * 0.2) < 0.3 && simplex(&F.info, p.x * 0.09, p.z * 0.09) < 0.8) t = .2f;
+    }
+    int y = W.sea + 17;
+    if (p.y <= y) return t;
+    return t - (simplex(&F.temp, (float)p.x / 8.0f, (float)p.z / 8.0f) * 8.0f + (float)p.y - (float)y) * 0.05f / 40.0f;
+}
+
+static bool freezes(P3 p, P3 at) { return temperature(biome_near(p), at) < 0.15f && (unsigned)(at.y - MINY) < HEIGHT && is(get(at), S_WATER) && source(get(at)); }
+
+enum { G_ANY, G_PLANT, G_DRY, G_DOUBLE, G_CANE, G_CACTUS, G_MUSHROOM, G_LILY, G_SEAGRASS, G_TALLSEA, G_KELP, G_LITTER, G_CARPET, G_BAMBOO, G_VINE, G_AZALEA, G_PROPAGULE,
+       G_ROOTS, G_MOSS, G_SPORE, G_DRIP, G_STEM, G_SMALLDRIP, G_PICKLE, G_CFLOWER, G_SNOW, G_FACES, G_CAVEVINE };
+static u8 grows[LEN(blk)];
+
+static void grows_init(void) {
+    static const struct { u8 g; const char *n; } G[] = {
+        {G_PLANT, "oak_sapling spruce_sapling birch_sapling jungle_sapling acacia_sapling cherry_sapling dark_oak_sapling pale_oak_sapling poplar_sapling short_grass fern bush firefly_bush "
+                  "dandelion golden_dandelion torchflower poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley open_eyeblossom "
+                  "closed_eyeblossom pink_petals wildflowers sweet_berry_bush"},
+        {G_DRY, "dead_bush short_dry_grass tall_dry_grass"}, {G_DOUBLE, "tall_grass large_fern sunflower lilac rose_bush peony pitcher_plant"}, {G_CANE, "sugar_cane"}, {G_CACTUS, "cactus"},
+        {G_MUSHROOM, "brown_mushroom red_mushroom"}, {G_LILY, "lily_pad"}, {G_SEAGRASS, "seagrass"}, {G_TALLSEA, "tall_seagrass"}, {G_KELP, "kelp kelp_plant"}, {G_LITTER, "leaf_litter"},
+        {G_CARPET, "moss_carpet pale_moss_carpet"}, {G_BAMBOO, "bamboo bamboo_sapling"}, {G_VINE, "vine"}, {G_AZALEA, "azalea flowering_azalea"}, {G_PROPAGULE, "mangrove_propagule"},
+        {G_ROOTS, "hanging_roots"}, {G_MOSS, "pale_hanging_moss"}, {G_SPORE, "spore_blossom"}, {G_DRIP, "big_dripleaf"}, {G_STEM, "big_dripleaf_stem"}, {G_SMALLDRIP, "small_dripleaf"},
+        {G_PICKLE, "sea_pickle"}, {G_CFLOWER, "cactus_flower"}, {G_SNOW, "snow"}, {G_FACES, "glow_lichen sculk_vein"}, {G_CAVEVINE, "cave_vines cave_vines_plant"}};
+    for (int i = 0; i < LEN(G); i++)
+        for (const char *s = G[i].n; *s; s += strspn(s, " ")) {
+            char n[48];
+            int l = strcspn(s, " ");
+            snprintf(n, sizeof n, "%.*s", l, s), s += l;
+            const Blk *b = block(n);
+            if (b) grows[b - blk] = G[i].g;
+        }
+}
+
+static bool survives(int st, P3 p) {
+    P3 under = off(p, 0, -1, 0);
+    int g = grows[state_blk[st]], b = get(under), a = get(off(p, 0, 1, 0));
+    switch (g) {
+    case G_PLANT: return has(tag("supports_vegetation"), b);
+    case G_DRY: return has(tag("supports_dry_vegetation"), b);
+    case G_DOUBLE: return state_is(st, "half", "upper") ? is(b, st) && state_is(b, "half", "lower") : has(tag("supports_vegetation"), b);
+    case G_CANE:
+        if (is(b, st)) return true;
+        for (int i = 0; has(tag("supports_sugar_cane"), b) && i < 4; i++) {
+            int s = get(go(under, FLAT[i], 1));
+            if (watery(s) || is(s, frosted_ice_)) return true;
+        }
+        return false;
+    case G_CACTUS:
+        for (int i = 0; i < 4; i++) {
+            int s = get(go(p, FLAT[i], 1));
+            if (solid(s) || is(s, S_LAVA)) return false;
+        }
+        return (is(b, st) || has(tag("supports_cactus"), b)) && !is(a, S_WATER) && !is(a, S_LAVA);
+    case G_MUSHROOM: return centre(b, UP);
+    case G_LILY: return ((source(b) && watery(b)) || has(tag("supports_lily_pad"), b)) && !(phys(get(p)) & PH_FLUID);
+    case G_SEAGRASS: return sturdy(b, UP) && !has(tag("cannot_support_seagrass"), b);
+    case G_TALLSEA: return state_is(st, "half", "upper") ? is(b, st) : sturdy(b, UP) && !has(tag("cannot_support_seagrass"), b) && source(get(p)) && watery(get(p));
+    case G_KELP: return !has(tag("cannot_support_kelp"), b) && (grows[state_blk[b]] == G_KELP || sturdy(b, UP));
+    case G_LITTER: return sturdy(b, UP);
+    case G_CARPET: return !air(b);
+    case G_BAMBOO: return has(tag("supports_bamboo"), b);
+    case G_VINE:
+        for (int d = UP; d <= EAST; d++)
+            if (state_is(st, SIDE[d], "true") && attach(get(go(p, d, 1)), d ^ 1)) return true;
+        return false;
+    case G_AZALEA: return has(tag("supports_azalea"), b);
+    case G_PROPAGULE: return state_is(st, "hanging", "true") ? has(tag("supports_hanging_mangrove_propagule"), a) : has(tag("supports_mangrove_propagule"), b);
+    case G_ROOTS: return sturdy(a, DOWN);
+    case G_MOSS: return attach(a, DOWN) || is(a, st);
+    case G_SPORE: return centre(a, DOWN) && !watery(get(p));
+    case G_DRIP: return is(b, st) || is(b, big_dripleaf_stem_) || has(tag("supports_big_dripleaf"), b);
+    case G_STEM: return (is(b, st) || has(tag("supports_big_dripleaf"), b)) && (is(a, st) || is(a, big_dripleaf_));
+    case G_SMALLDRIP:
+        if (state_is(st, "half", "upper")) return is(b, st) && state_is(b, "half", "lower");
+        return has(tag("supports_small_dripleaf"), b) || (source(get(p)) && watery(get(p)) && has(tag("supports_vegetation"), b));
+    case G_PICKLE: return phys(b) >> UP & 1;
+    case G_CFLOWER: return has(tag("support_override_cactus_flower"), b) || centre(b, UP);
+    case G_SNOW:
+        if (has(tag("cannot_support_snow_layer"), b)) return false;
+        return has(tag("support_override_snow_layer"), b) || attach(b, UP);
+    case G_CAVEVINE: return grows[state_blk[a]] == G_CAVEVINE || sturdy(a, DOWN);
+    case G_FACES: {
+        bool any = false;
+        for (int d = 0; d < 6; d++)
+            if (state_is(st, SIDE[d], "true")) {
+                if (!attach(get(go(p, d, 1)), d ^ 1)) return false;
+                any = true;
+            }
+        return any;
+    }
+    }
+    return true;
+}
+
+static N *nnew(int op) {
+    N *n = anew(&W.mem, sizeof *n);
+    *n = (N){.op = op};
+    return n;
+}
+
+static const char *kind(const J *j, const char *k) {
+    const char *t = js(j, k);
+    return t ? bare(t) : "";
+}
+
+enum { I_CONST, I_UNIFORM, I_TRI, I_TRAP, I_BIAS, I_CLAMP, I_NORMAL, I_LIST, I_HBIAS, I_HVERY };
+
+static int bound(const J *j) { return !j ? 0 : j->t == 'n' ? (int)j->n : anchor(j); }
+
+static N *ints(const J *j) {
+    if (!j || j->t == 'n') {
+        N *n = nnew(I_CONST);
+        n->i[0] = j ? j->n : 0;
+        return n;
+    }
+    const char *t = kind(j, "type");
+    N *n = nnew(I_UNIFORM);
+    if (!*t || !strcmp(t, "constant")) return n->op = I_CONST, n->i[0] = bound(*t ? jget(j, "value") : j), n;
+    const J *lo = jget(j, "min_inclusive"), *hi = jget(j, "max_inclusive");
+    bool high = lo && lo->t == '{';
+    n->i[0] = bound(lo ? lo : jget(j, "min")), n->i[1] = bound(hi ? hi : jget(j, "max")), n->i[2] = jnum(j, high ? "inner" : "plateau", high ? 1 : 0);
+    if (!strcmp(t, "trapezoid")) n->op = high || n->i[0] != -n->i[1] || (n->i[2] = jnum(j, "plateau", 0)) ? I_TRAP : I_TRI, n->i[2] = jnum(j, "plateau", 0);
+    else if (!strcmp(t, "biased_to_bottom")) n->op = high ? I_HBIAS : I_BIAS;
+    else if (!strcmp(t, "very_biased_to_bottom")) n->op = I_HVERY;
+    else if (!strcmp(t, "clamped")) n->op = I_CLAMP, n->k[0] = ints(jget(j, "source"));
+    else if (!strcmp(t, "clamped_normal")) n->op = I_NORMAL, n->f[0] = jnum(j, "mean", 0), n->f[1] = jnum(j, "deviation", 0);
+    else if (!strcmp(t, "weighted_list")) {
+        n->op = I_LIST, n->i[0] = 0;
+        N **q = &n->kid;
+        for (J *e = jget(j, "distribution")->kid; e; e = e->next, q = &(*q)->next) *q = ints(jget(e, "data")), n->i[0] += (*q)->i[5] = jnum(e, "weight", 1);
+    } else if (strcmp(t, "uniform")) die("unknown number provider %s", t);
+    return n;
+}
+
+static int nextin(int a, int b) { return a >= b ? a : dint(b - a + 1) + a; }
+
+static int val(const N *n) {
+    int a = n->i[0], b = n->i[1], c = n->i[2];
+    switch (n->op) {
+    case I_UNIFORM: return a > b ? a : drange(a, b);
+    case I_TRI: return a = dint(b + 1), a - dint(b + 1);
+    case I_TRAP: {
+        if (a > b) return a;
+        if (c >= b - a) return drange(a, b);
+        int s = (b - a - c) / 2, v = a + drange(0, b - a - s);
+        return v + drange(0, s);
+    }
+    case I_BIAS: return a + dint(dint(b - a + 1) + 1);
+    case I_CLAMP: return CLAMP(val(n->k[0]), a, b);
+    case I_NORMAL: return CLAMP(n->f[0] + (float)dnormal() * n->f[1], (float)a, (float)b);
+    case I_LIST: {
+        const N *e = n->kid;
+        for (int r = dint(a); (r -= e->i[5]) >= 0;) e = e->next;
+        return val(e);
+    }
+    case I_HBIAS:
+        if (b - a - c + 1 <= 0) return a;
+        return dint(dint(b - a - c + 1) + c) + a;
+    case I_HVERY:
+        if (b - a - c + 1 <= 0) return a;
+        b = nextin(a + c, b), b = nextin(a, b - 1);
+        return nextin(a, b - 1 + c);
+    }
+    return a;
+}
+
+enum { B_TRUE, B_SET, B_FLUID, B_STURDY, B_SOLID, B_REPL, B_SURVIVE, B_ALL, B_ANY, B_NOT, B_VOLUME, B_BELOW, B_HEIGHT, B_BOUNDS };
+
+static int heightmap(const J *j) {
+    static const char *n[] = {"WORLD_SURFACE_WG", "OCEAN_FLOOR_WG", "WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"};
+    const char *s = js(j, "heightmap");
+    for (int i = 0; s && i < 6; i++)
+        if (!strcmp(n[i], s)) return i;
+    die("unknown heightmap %s", s ? s : "");
+}
+
+static void triple(const J *j, int *o) {
+    if (j) o[0] = j->kid->n, o[1] = j->kid->next->n, o[2] = j->kid->next->next->n;
+}
+
+static int dir_named(const char *s) {
+    for (int i = 0; s && i < 6; i++)
+        if (!strcmp(SIDE[i], s)) return i;
+    return UP;
+}
+
+static N *pred(const J *j) {
+    if (!j) return nnew(B_TRUE);
+    const char *t = kind(j, js(j, "type") ? "type" : "predicate_type");
+    N *n = nnew(B_TRUE);
+    triple(jget(j, "offset"), n->i);
+    if (!strcmp(t, "matching_blocks")) n->op = B_SET, n->set = set_of(jget(j, "blocks"));
+    else if (!strcmp(t, "block_match")) n->op = B_SET, n->set = set_of(jget(j, "block"));
+    else if (!strcmp(t, "matching_block_tag") || !strcmp(t, "tag_match")) n->op = B_SET, n->set = tag(js(j, "tag"));
+    else if (!strcmp(t, "matching_fluids")) n->op = B_FLUID, n->i[3] = !strcmp(kind(j, "fluids"), "empty") ? 0 : jget(j, "state") ? 2 : 1;
+    else if (!strcmp(t, "has_sturdy_face")) n->op = B_STURDY, n->i[3] = dir_named(js(j, "direction"));
+    else if (!strcmp(t, "solid")) n->op = B_SOLID;
+    else if (!strcmp(t, "replaceable")) n->op = B_REPL;
+    else if (!strcmp(t, "would_survive")) n->op = B_SURVIVE, n->i[3] = state_of(jget(j, "state"));
+    else if (!strcmp(t, "all_of") || !strcmp(t, "any_of")) {
+        n->op = t[1] == 'l' ? B_ALL : B_ANY;
+        N **q = &n->kid;
+        for (J *e = jget(j, jget(j, "rules") ? "rules" : "predicates")->kid; e; e = e->next, q = &(*q)->next) *q = pred(e);
+    } else if (!strcmp(t, "not")) n->op = B_NOT, n->kid = pred(jget(j, "predicate"));
+    else if (!strcmp(t, "volume_match")) n->op = B_VOLUME, triple(jget(j, "min"), n->i), triple(jget(j, "max"), n->i + 3), n->kid = pred(jget(j, "match"));
+    else if (!strcmp(t, "below_heightmap")) n->op = B_BELOW, n->i[3] = heightmap(j);
+    else if (!strcmp(t, "height_range") || !strcmp(t, "height_match")) n->op = B_HEIGHT, n->i[3] = bound(jget(j, "min_inclusive")), n->i[4] = bound(jget(j, "max_inclusive"));
+    else if (!strcmp(t, "inside_world_bounds")) n->op = B_BOUNDS;
+    else if (strcmp(t, "true") && strcmp(t, "always_true")) die("unknown block test %s", t);
+    return n;
+}
+
+static bool test(const N *n, P3 at) {
+    P3 p = off(at, n->i[0], n->i[1], n->i[2]);
+    switch (n->op) {
+    case B_SET: return has(n->set, get(p));
+    case B_FLUID: return !n->i[3] ? !(phys(get(p)) & PH_FLUID) : watery(get(p)) && (n->i[3] == 1 || source(get(p)));
+    case B_STURDY: return sturdy(get(p), n->i[3]);
+    case B_SOLID: return solid(get(p));
+    case B_REPL: return blk[state_blk[get(p)]].flags & F_REPL;
+    case B_SURVIVE: return survives(n->i[3], p);
+    case B_ALL:
+        for (const N *k = n->kid; k; k = k->next)
+            if (!test(k, at)) return false;
+        return true;
+    case B_ANY:
+        for (const N *k = n->kid; k; k = k->next)
+            if (test(k, at)) return true;
+        return false;
+    case B_NOT: return !test(n->kid, at);
+    case B_VOLUME:
+        for (int x = n->i[0]; x <= n->i[3]; x++)
+            for (int z = n->i[2]; z <= n->i[5]; z++)
+                for (int y = n->i[1]; y <= n->i[4]; y++)
+                    if (!test(n->kid, off(at, x, y, z))) return false;
+        return true;
+    case B_BELOW: return at.y < top_at(n->i[3], at.x, at.z);
+    case B_HEIGHT: return at.y >= n->i[3] && at.y <= n->i[4];
+    case B_BOUNDS: return (unsigned)(p.y - MINY) < HEIGHT;
+    }
+    return true;
+}
+
+enum { S_ONE, S_WEIGHTED, S_NOISE, S_DUAL, S_THRESHOLD, S_RANDINT, S_RULES, S_ROTATED, S_RANDBLOCK, S_COPY };
+
+static N *states(const J *j);
+
+static N *state_list(const J *j, int *n) {
+    N *o = nullptr, **q = &o;
+    for (J *e = j->kid; e; e = e->next, q = &(*q)->next, ++*n) *q = states(e);
+    return o;
+}
+
+static N *states(const J *j) {
+    N *n = nnew(S_ONE);
+    if (j->t == 's' && !block(j->s)) {
+        Arena a = nullptr;
+        J *f = jar_json(&a, "data/minecraft/worldgen/block_state_provider/%s.json", bare(j->s));
+        if (!f) die("unknown state provider %s", j->s);
+        n = states(f);
+        afree(&a);
+        return n;
+    }
+    if (j->t == 's' || !js(j, "type")) return n->i[0] = state_of(j), n;
+    const char *t = kind(j, "type");
+    n->d[0] = (double)(float)jnum(j, "scale", 1), n->f[1] = jnum(j, "slow_scale", 1);
+    if (jget(j, "noise")) noise_build(n->ns, jget(j, "noise"), nullptr, jnum(j, "seed", 0));
+    if (!strcmp(t, "simple")) return states(jget(j, "state"));
+    if (!strcmp(t, "weighted")) {
+        n->op = S_WEIGHTED;
+        N **q = &n->kid;
+        for (J *e = jget(j, "entries")->kid; e; e = e->next, q = &(*q)->next) *q = states(jget(e, "data")), n->i[0] += (*q)->i[5] = jnum(e, "weight", 1);
+    } else if (!strcmp(t, "noise") || !strcmp(t, "dual_noise")) {
+        n->op = *t == 'n' ? S_NOISE : S_DUAL;
+        n->kid = state_list(jget(j, "states"), n->i);
+        if (n->op == S_DUAL) noise_build(n->ns + 1, jget(j, "slow_noise"), nullptr, jnum(j, "seed", 0)), n->i[1] = jget(j, "variety")->kid->n, n->i[2] = jget(j, "variety")->kid->next->n;
+    } else if (!strcmp(t, "noise_threshold")) {
+        n->op = S_THRESHOLD, n->f[2] = jnum(j, "threshold", 0), n->f[3] = jnum(j, "high_chance", 0);
+        n->k[0] = states(jget(j, "default_state")), n->k[1] = state_list(jget(j, "low_states"), n->i), n->k[2] = state_list(jget(j, "high_states"), n->i + 1);
+    } else if (!strcmp(t, "randomized_int")) {
+        n->op = S_RANDINT, n->k[0] = states(jget(j, "source")), n->k[1] = ints(jget(j, "values"));
+        const char *p = js(j, "property");
+        n->set = memcpy(anew(&W.mem, strlen(p) + 1), p, strlen(p) + 1);
+    } else if (!strcmp(t, "rule_based")) {
+        n->op = S_RULES, n->k[0] = jget(j, "fallback") ? states(jget(j, "fallback")) : nullptr;
+        N **q = &n->kid;
+        for (J *e = jget(j, "rules")->kid; e; e = e->next, q = &(*q)->next) *q = nnew(0), (*q)->k[0] = pred(jget(e, "if_true")), (*q)->k[1] = states(jget(e, "then"));
+    } else if (!strcmp(t, "rotated")) n->op = S_ROTATED, n->k[0] = states(jget(j, "state")), n->i[0] = js(j, "direction") ? dir_named(js(j, "direction")) : -1;
+    else if (!strcmp(t, "copy_properties")) n->op = S_COPY, n->k[0] = states(jget(j, "source"));
+    else if (!strcmp(t, "random_block")) {
+        n->op = S_RANDBLOCK;
+        const u64 *s = set_of(jget(j, "blocks"));
+        N **q = &n->kid;
+        for (int i = 0; i < nblk; i++)
+            if (s[i >> 6] >> (i & 63) & 1) *q = nnew(S_ONE), (*q)->i[0] = blk[i].first + blk[i].def, q = &(*q)->next, n->i[0]++;
+    } else die("unknown state provider %s", t);
+    return n;
+}
+
+static const N *nth(const N *l, int i) {
+    while (i--) l = l->next;
+    return l;
+}
+
+static int noise_pick(float v, int n) { return CLAMP((1.0f + v) / 2.0f, 0.0f, 0.9999f) * (float)n; }
+
+static int pick(const N *n, P3 p) {
+    switch (n->op) {
+    case S_WEIGHTED: {
+        const N *e = n->kid;
+        for (int r = dint(n->i[0]); (r -= e->i[5]) >= 0;) e = e->next;
+        return pick(e, p);
+    }
+    case S_NOISE: return nth(n->kid, noise_pick(noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]), n->i[0]))->i[0];
+    case S_DUAL: {
+        float s = n->f[1];
+#define SLOW(x_, z_) noise(n->ns + 1, (double)((float)(x_) * s), (double)((float)p.y * s), (double)((float)(z_) * s))
+        double v = CLAMP(((double)SLOW(p.x, p.z) + 1) / 2, 0, 1);
+        int c = n->i[1] + v * (n->i[2] + 1 - n->i[1]), at = noise_pick(noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]), c);
+        return nth(n->kid, noise_pick(SLOW(p.x + at * 54545, p.z + at * 34234), n->i[0]))->i[0];
+    }
+    case S_THRESHOLD:
+        if ((double)noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]) < (double)n->f[2]) return nth(n->k[1], dint(n->i[0]))->i[0];
+        if (dfloat() < n->f[3]) return nth(n->k[2], dint(n->i[1]))->i[0];
+        return n->k[0]->i[0];
+    case S_RANDINT: {
+        int s = pick(n->k[0], p);
+        char v[12];
+        snprintf(v, sizeof v, "%d", val(n->k[1]));
+        return with(s, (const char *)n->set, v);
+    }
+    case S_RULES:
+        for (const N *r = n->kid; r; r = r->next) {
+            int s = test(r->k[0], p) ? pick(r->k[1], p) : -1;
+            if (s >= 0) return s;
+        }
+        return n->k[0] ? pick(n->k[0], p) : -1;
+    case S_ROTATED: {
+        int d = n->i[0] < 0 ? dint(6) : n->i[0];
+        return with(axis_of(pick(n->k[0], p), d), "facing", SIDE[d]);
+    }
+    case S_RANDBLOCK: return nth(n->kid, dint(n->i[0]))->i[0];
+    case S_COPY: {
+        int s = pick(n->k[0], p), o = get(p);
+        const Blk *b = blk + state_blk[o];
+        for (int i = 0; i < b->nprop; i++) {
+            char k[32], v[32];
+            size_t l;
+            const char *w = state_str(b, o, i, &l);
+            snprintf(k, sizeof k, "%.*s", (int)strcspn(b->prop[i], "="), b->prop[i]), snprintf(v, sizeof v, "%.*s", (int)l, w);
+            s = with(s, k, v);
+        }
+        return s;
+    }
+    }
+    return n->i[0];
+}
+
+static int pick_must(const N *n, P3 p) {
+    int s = pick(n, p);
+    return s < 0 ? get(p) : s;
+}
+
+enum { M_COUNT, M_RARITY, M_SQUARE, M_HEIGHTMAP, M_RANGE, M_OFFSET, M_SCAN, M_WATER, M_RELATIVE, M_NOISELEVEL, M_NOISECOUNT, M_CHANCE, M_CHOICE, M_PRED, M_BIOME, M_CUBOID };
+
+static N *modifier(const J *j) {
+    const char *t = kind(j, "type");
+    N *n = nnew(M_COUNT);
+    if (!strcmp(t, "count")) n->k[0] = ints(jget(j, "count"));
+    else if (!strcmp(t, "rarity_filter")) n->op = M_RARITY, n->f[0] = 1.0f / (float)jnum(j, "chance", 1);
+    else if (!strcmp(t, "in_square")) n->op = M_SQUARE;
+    else if (!strcmp(t, "heightmap")) n->op = M_HEIGHTMAP, n->i[0] = heightmap(j);
+    else if (!strcmp(t, "height_range")) n->op = M_RANGE, n->k[0] = ints(jget(j, "height"));
+    else if (!strcmp(t, "offset")) n->op = M_OFFSET, n->k[0] = ints(jget(j, "x")), n->k[1] = ints(jget(j, "y")), n->k[2] = ints(jget(j, "z"));
+    else if (!strcmp(t, "environment_scan"))
+        n->op = M_SCAN, n->i[0] = dir_named(js(j, "direction_of_search")), n->i[1] = jnum(j, "max_steps", 1), n->k[0] = pred(jget(j, "target_condition")), n->k[1] = pred(jget(j, "allowed_search_condition"));
+    else if (!strcmp(t, "surface_water_depth_filter")) n->op = M_WATER, n->i[0] = jnum(j, "max_water_depth", 0);
+    else if (!strcmp(t, "surface_relative_threshold_filter")) n->op = M_RELATIVE, n->i[0] = heightmap(j), n->i[1] = jnum(j, "min_inclusive", INT32_MIN), n->i[2] = jnum(j, "max_inclusive", INT32_MAX);
+    else if (!strcmp(t, "noise_threshold_count")) n->op = M_NOISELEVEL, n->d[0] = jnum(j, "noise_level", 0), n->i[0] = jnum(j, "below_noise", 0), n->i[1] = jnum(j, "above_noise", 0);
+    else if (!strcmp(t, "noise_based_count")) n->op = M_NOISECOUNT, n->i[0] = jnum(j, "noise_to_count_ratio", 0), n->d[0] = jnum(j, "noise_factor", 1), n->d[1] = jnum(j, "noise_offset", 0);
+    else if (!strcmp(t, "random_chance")) n->op = M_CHANCE, n->f[0] = jnum(j, "chance", 0);
+    else if (!strcmp(t, "randomly_selected")) {
+        n->op = M_CHOICE;
+        N **q = &n->kid;
+        for (J *e = jget(j, "placements")->kid; e; e = e->next, q = &(*q)->next, n->i[0]++) *q = modifier(e);
+    } else if (!strcmp(t, "block_predicate_filter")) n->op = M_PRED, n->k[0] = pred(jget(j, "predicate"));
+    else if (!strcmp(t, "biome")) n->op = M_BIOME;
+    else if (!strcmp(t, "cuboid")) n->op = M_CUBOID, n->k[0] = ints(jget(j, "xz_size")), n->k[1] = ints(jget(j, "y_size")), n->i[0] = jnum(j, "include_edges", 1), n->i[1] = jnum(j, "include_interior", 1);
+    else die("unknown placement %s", t);
+    return n;
+}
+
+enum { E_NONE, E_BLOCK, E_COLUMN, E_DISK, E_SELECT, E_SIMPLE, E_WEIGHTED, E_COIN, E_SEQ, E_OVERLAY, E_ORE, E_SPRING, E_FREEZE, E_BAMBOO, E_VINES, E_BROWN, E_RED, E_FALLEN, E_TREE, E_BLOB,
+       E_PATCH, E_SPREAD, E_PILE, E_FACES, E_SPIKE, E_LAKE, E_ROOM, E_GEODE, E_ROOTS, E_DRIP, E_CLUSTER, E_MAGMA };
+enum { T_STRAIGHT, T_FORKING, T_GIANT, T_JUNGLE, T_DARK, T_FANCY, T_BENDING, T_UPWARD, T_CHERRY, T_POPLAR };
+enum { L_BLOB, L_SPRUCE, L_PINE, L_ACACIA, L_BUSH, L_FANCY, L_JUNGLE, L_MEGAPINE, L_DARK, L_SPREAD, L_CHERRY, L_POPLAR };
+enum { A_GROUND, A_LEAVES, A_LOGS, A_BEES, A_COCOA, A_HEART, A_LEAFVINE, A_MOSS, A_LITTER, A_SHELF, A_TRUNKVINE };
+
+static N *feature(const J *j);
+
+static N *reals(const J *j) {
+    N *n = nnew(0);
+    const char *t = kind(j, "type");
+    n->f[0] = j->t == 'n' ? j->n : jnum(j, *t == 'u' ? "min_inclusive" : "mean", 0);
+    if (*t == 'u') n->op = 1, n->f[1] = jnum(j, "max_exclusive", 0);
+    else if (*t) n->op = 2, n->f[1] = jnum(j, "deviation", 0), n->f[2] = jnum(j, "min", 0), n->f[3] = jnum(j, "max", 0);
+    return n;
+}
+
+static int named(const char *t, const char *const *v, int n, const char *what) {
+    for (int i = 0; i < n; i++)
+        if (!strcmp(v[i], t)) return i;
+    die("unknown %s %s", what, t);
+}
+
+static N *placed(const J *j) {
+    char *key = nullptr;
+    if (j->t == 's') {
+        for (int i = 0; i < F.nplaced; i++)
+            if (!strcmp(F.pname[i], bare(j->s))) return F.placed[i];
+        key = strcpy(anew(&W.mem, strlen(j->s) + 1), bare(j->s));
+    }
+    Arena a = nullptr;
+    const J *b = key ? jar_json(&a, "data/minecraft/worldgen/placed_feature/%s.json", key) : j;
+    if (!b || F.nplaced == LEN(F.placed)) die("missing placed feature %s", key ? key : "");
+    N *n = nnew(0), **q = &n->kid;
+    if (key) F.pname[F.nplaced] = key, F.placed[F.nplaced++] = n;
+    n->set = memset(anew(&W.mem, 16), 0, 16);
+    n->k[0] = feature(jget(b, "feature"));
+    for (J *e = jget(b, "placement") ? jget(b, "placement")->kid : nullptr; e; e = e->next, q = &(*q)->next) *q = modifier(e);
+    afree(&a);
+    return n;
+}
+
+static int sides(const J *j) {
+    int m = 0;
+    for (J *e = j ? j->kid : nullptr; e; e = e->next) m = m * 8 + 1 + dir_named(e->s);
+    return m;
+}
+
+static N *decorator(const J *j) {
+    static const char *const v[] = {"alter_ground", "attached_to_leaves", "attached_to_logs", "beehive", "cocoa", "creaking_heart", "leave_vine", "pale_moss", "place_on_ground", "shelf_mushroom", "trunk_vine"};
+    N *n = nnew(named(kind(j, "type"), v, LEN(v), "tree decorator"));
+    const J *s = jget(j, "provider");
+    if (!s) s = jget(j, "block_provider");
+    if (!s) s = jget(j, "block_state_provider");
+    if (s) n->k[0] = states(s);
+    n->f[0] = jnum(j, "probability", 0);
+    n->i[0] = sides(jget(j, "directions"));
+    if (n->op == A_LEAVES) n->i[1] = jnum(j, "exclusion_radius_xz", 0), n->i[2] = jnum(j, "exclusion_radius_y", 0), n->i[3] = jnum(j, "required_empty_blocks", 1);
+    if (n->op == A_LITTER) n->i[1] = jnum(j, "tries", 128), n->i[2] = jnum(j, "radius", 2), n->i[3] = jnum(j, "height", 1);
+    if (n->op == A_MOSS) {
+        n->f[0] = jnum(j, "leaves_probability", 0), n->f[1] = jnum(j, "trunk_probability", 0), n->f[2] = jnum(j, "ground_probability", 0);
+        n->k[1] = feature(&(J){.t = 's', .s = "pale_moss_patch"});
+    }
+    return n;
+}
+
+static N *decorators(const J *j) {
+    N *o = nullptr, **q = &o;
+    for (J *e = j ? j->kid : nullptr; e; e = e->next, q = &(*q)->next) *q = decorator(e);
+    return o;
+}
+
+static N *trunk(const J *j) {
+    static const char *const v[] = {"straight_trunk_placer", "forking_trunk_placer", "giant_trunk_placer", "mega_jungle_trunk_placer", "dark_oak_trunk_placer", "fancy_trunk_placer",
+                                    "bending_trunk_placer", "upwards_branching_trunk_placer", "cherry_trunk_placer", "poplar_trunk_placer"};
+    N *n = nnew(named(kind(j, "type"), v, LEN(v), "trunk placer"));
+    n->i[0] = jnum(j, "base_height", 0), n->i[1] = jnum(j, "height_rand_a", 0), n->i[2] = jnum(j, "height_rand_b", 0);
+    if (n->op == T_BENDING) n->i[3] = jnum(j, "min_height_for_leaves", 1), n->k[0] = ints(jget(j, "bend_length"));
+    if (n->op == T_UPWARD) n->k[0] = ints(jget(j, "extra_branch_steps")), n->k[1] = ints(jget(j, "extra_branch_length")), n->f[0] = jnum(j, "place_branch_per_log_probability", 0), n->set = set_of(jget(j, "can_grow_through"));
+    if (n->op == T_CHERRY) {
+        n->k[0] = ints(jget(j, "branch_count")), n->k[1] = ints(jget(j, "branch_horizontal_length")), n->k[2] = ints(jget(j, "branch_start_offset_from_top")), n->k[3] = ints(jget(j, "branch_end_offset_from_top"));
+        *(n->k[4] = nnew(I_UNIFORM)) = *n->k[2], n->k[4]->i[1]--;
+    }
+    if (n->op == T_POPLAR) n->k[0] = ints(jget(j, "trunk_height_above_branches")), n->k[1] = ints(jget(j, "branch_amount"));
+    return n;
+}
+
+static N *foliage(const J *j) {
+    static const char *const v[] = {"blob_foliage_placer", "spruce_foliage_placer", "pine_foliage_placer", "acacia_foliage_placer", "bush_foliage_placer", "fancy_foliage_placer",
+                                    "jungle_foliage_placer", "mega_pine_foliage_placer", "dark_oak_foliage_placer", "random_spread_foliage_placer", "cherry_foliage_placer", "poplar_foliage_placer"};
+    N *n = nnew(named(kind(j, "type"), v, LEN(v), "foliage placer"));
+    const J *h = jget(j, n->op == L_SPRUCE ? "trunk_height" : n->op == L_MEGAPINE ? "crown_height" : n->op == L_SPREAD ? "foliage_height" : "height");
+    n->k[0] = ints(jget(j, "radius")), n->k[1] = ints(jget(j, "offset")), n->k[2] = ints(h);
+    n->i[0] = jnum(j, "leaf_placement_attempts", 0);
+    if (n->op == L_CHERRY)
+        n->f[0] = jnum(j, "wide_bottom_layer_hole_chance", 0), n->f[1] = jnum(j, "corner_hole_chance", 0), n->f[2] = jnum(j, "hanging_leaves_chance", 0), n->f[3] = jnum(j, "hanging_leaves_extension_chance", 0);
+    if (n->op == L_POPLAR) n->f[0] = jnum(j, "side_hole_chance", 0);
+    return n;
+}
+
+static N *placed_list(const J *j) {
+    N *o = nullptr, **q = &o;
+    for (const J *e = j->t == '[' ? j->kid : j; e; e = j->t == '[' ? e->next : nullptr, q = &(*q)->next) {
+        const J *f = jget(e, "data") ? jget(e, "data") : jget(e, "chance") ? jget(e, "feature") : e;
+        *q = nnew(0), (*q)->k[0] = placed(f), (*q)->i[0] = jnum(e, "weight", 1), (*q)->f[0] = jnum(e, "chance", 0);
+    }
+    return o;
+}
+
+static N *feature(const J *j) {
+    if (j->t == 's') {
+        for (int i = 0; i < F.nfeat; i++)
+            if (!strcmp(F.fname[i], bare(j->s))) return F.feat[i];
+        char *key = strcpy(anew(&W.mem, strlen(j->s) + 1), bare(j->s));
+        Arena a = nullptr;
+        J *f = jar_json(&a, "data/minecraft/worldgen/feature/%s.json", key);
+        if (!f || F.nfeat == LEN(F.feat)) die("missing feature %s", key);
+        int at = F.nfeat++;
+        F.fname[at] = key, F.feat[at] = nnew(E_NONE);
+        *F.feat[at] = *feature(f);
+        afree(&a);
+        return F.feat[at];
+    }
+    const char *t = kind(j, "type");
+    N *n = nnew(E_NONE), **q = &n->kid;
+    const J *to = jget(j, "state") ? jget(j, "state") : jget(j, "state_provider") ? jget(j, "state_provider") : jget(j, "block");
+    if (!strcmp(t, "simple_block")) n->op = E_BLOCK, n->k[0] = states(jget(j, "to_place"));
+    else if (!strcmp(t, "block_column")) {
+        n->op = E_COLUMN, n->k[0] = pred(jget(j, "allowed_placement")), n->i[0] = dir_named(js(j, "direction")), n->i[1] = jnum(j, "prioritize_tip", 0);
+        for (J *e = jget(j, "layers")->kid; e; e = e->next, q = &(*q)->next) *q = nnew(0), (*q)->k[0] = ints(jget(e, "height")), (*q)->k[1] = states(jget(e, "provider"));
+    } else if (!strcmp(t, "disk")) n->op = E_DISK, n->k[0] = states(to), n->k[1] = pred(jget(j, "target")), n->k[2] = ints(jget(j, "radius")), n->i[0] = jnum(j, "half_height", 0);
+    else if (!strcmp(t, "random_selector")) n->op = E_SELECT, n->kid = placed_list(jget(j, "features")), n->k[0] = placed(jget(j, "default"));
+    else if (!strcmp(t, "random_boolean_selector")) n->op = E_COIN, n->k[0] = placed(jget(j, "feature_true")), n->k[1] = placed(jget(j, "feature_false"));
+    else if (!strcmp(t, "simple_random_selector") || !strcmp(t, "weighted_random_selector") || !strcmp(t, "sequence") || !strcmp(t, "overlay")) {
+        n->op = *t == 'w' ? E_WEIGHTED : *t == 'o' ? E_OVERLAY : t[1] == 'i' ? E_SIMPLE : E_SEQ, n->kid = placed_list(jget(j, "features"));
+        for (N *e = n->kid; e; e = e->next) n->i[0] += e->i[0];
+    } else if (!strcmp(t, "ore")) {
+        n->op = E_ORE, n->i[0] = jnum(j, "size", 0), n->f[0] = jnum(j, "discard_chance_on_air_exposure", 0);
+        for (J *e = jget(j, "targets")->kid; e; e = e->next, q = &(*q)->next) *q = nnew(0), (*q)->k[0] = pred(jget(e, "target")), (*q)->i[0] = state_of(jget(e, "state"));
+    } else if (!strcmp(t, "spring_feature")) {
+        const Blk *b = block(js(to, "id"));
+        n->op = E_SPRING, n->i[0] = b->first + b->def, n->i[1] = jnum(j, "requires_block_below", 1), n->i[2] = jnum(j, "rock_count", 4), n->i[3] = jnum(j, "hole_count", 1), n->set = set_of(jget(j, "valid_blocks"));
+    } else if (!strcmp(t, "freeze_top_layer")) n->op = E_FREEZE;
+    else if (!strcmp(t, "bamboo")) n->op = E_BAMBOO, n->f[0] = jnum(j, "probability", 0);
+    else if (!strcmp(t, "vines")) n->op = E_VINES;
+    else if (!strcmp(t, "huge_brown_mushroom") || !strcmp(t, "huge_red_mushroom"))
+        n->op = t[5] == 'b' ? E_BROWN : E_RED, n->k[0] = states(jget(j, "cap_provider")), n->k[1] = states(jget(j, "stem_provider")), n->k[2] = pred(jget(j, "can_place_on")), n->i[0] = jnum(j, "foliage_radius", 2);
+    else if (!strcmp(t, "fallen_tree")) n->op = E_FALLEN, n->k[0] = states(jget(j, "trunk_provider")), n->k[1] = ints(jget(j, "log_length")), n->k[2] = decorators(jget(j, "stump_decorators")), n->k[3] = decorators(jget(j, "log_decorators"));
+    else if (!strcmp(t, "tree")) {
+        const J *z = jget(j, "minimum_size"), *r = jget(j, "root_placer");
+        bool three = !strncmp(kind(z, "type"), "three", 5);
+        n->op = E_TREE, n->k[0] = trunk(jget(j, "trunk_placer")), n->k[1] = foliage(jget(j, "foliage_placer")), n->k[2] = states(jget(j, "trunk_provider")), n->k[3] = states(jget(j, "foliage_provider"));
+        n->k[4] = states(jget(j, "below_trunk_provider")), n->kid = decorators(jget(j, "decorators")), n->i[0] = jnum(j, "ignore_vines", 0), n->i[1] = jnum(z, "min_clipped_height", 999);
+        N *s = n->k[5] = nnew(three);
+        s->i[0] = jnum(z, "limit", 1), s->i[1] = jnum(z, "upper_limit", 1), s->i[2] = jnum(z, "lower_size", 0), s->i[3] = jnum(z, "middle_size", 1), s->i[4] = jnum(z, "upper_size", 1);
+        if (r) {
+            const J *m = jget(r, "mangrove_root_placement"), *up = jget(r, "above_root_placement");
+            N *o = n->k[6] = nnew(0);
+            o->k[0] = ints(jget(r, "trunk_offset_y")), o->k[1] = states(jget(r, "root_provider")), o->k[2] = states(jget(m, "muddy_roots_provider"));
+            o->k[3] = up ? states(jget(up, "above_root_provider")) : nullptr, o->f[1] = jnum(up, "above_root_placement_chance", 0);
+            o->set = set_of(jget(m, "can_grow_through")), o->set2 = set_of(jget(m, "muddy_roots_in"));
+            o->i[0] = jnum(m, "max_root_width", 8), o->i[1] = jnum(m, "max_root_length", 15), o->f[0] = jnum(m, "random_skew_chance", 0);
+        }
+    } else if (!strcmp(t, "block_blob")) n->op = E_BLOB, n->i[0] = state_of(to), n->k[0] = pred(jget(j, "can_place_on"));
+    else if (!strcmp(t, "vegetation_patch") || !strcmp(t, "waterlogged_vegetation_patch")) {
+        n->op = E_PATCH, n->i[0] = *t == 'w', n->i[1] = !strcmp(kind(j, "surface"), "ceiling") ? UP : DOWN, n->i[2] = jnum(j, "vertical_range", 1);
+        n->set = set_of(jget(j, "replaceable")), n->k[0] = states(jget(j, "ground_state")), n->k[1] = placed(jget(j, "vegetation_feature")), n->k[2] = ints(jget(j, "depth")), n->k[3] = ints(jget(j, "xz_radius"));
+        n->f[0] = jnum(j, "extra_bottom_block_chance", 0), n->f[1] = jnum(j, "extra_edge_column_chance", 0), n->f[2] = jnum(j, "vegetation_chance", 0);
+    } else if (!strcmp(t, "random_neighbor_spread"))
+        n->op = E_SPREAD, n->k[0] = states(to), n->k[1] = pred(jget(j, "can_replace")), n->k[2] = ints(jget(j, "attempts")), n->k[3] = ints(jget(j, "xz_offset")), n->k[4] = ints(jget(j, "y_offset")), n->set = set_of(jget(j, "accepted_neighbors"));
+    else if (!strcmp(t, "block_pile")) n->op = E_PILE, n->k[0] = states(to);
+    else if (!strcmp(t, "multiface_growth")) {
+        n->op = E_FACES, n->i[0] = state_of(jget(j, "block")), n->i[1] = jnum(j, "search_range", 10), n->f[0] = jnum(j, "chance_of_spreading", 0.5), n->set = set_of(jget(j, "can_be_placed_on"));
+        n->i[2] = (jnum(j, "can_place_on_ceiling", 0) ? 1 << UP : 0) | (jnum(j, "can_place_on_floor", 0) ? 1 << DOWN : 0) | (jnum(j, "can_place_on_wall", 0) ? 60 : 0);
+    } else if (!strcmp(t, "spike")) n->op = E_SPIKE, n->i[0] = state_of(to), n->k[0] = pred(jget(j, "can_place_on")), n->k[1] = pred(jget(j, "can_replace"));
+    else if (!strcmp(t, "lake")) n->op = E_LAKE, n->k[0] = states(jget(j, "fluid")), n->k[1] = states(jget(j, "barrier")), n->k[2] = pred(jget(j, "can_place_feature")), n->k[3] = pred(jget(j, "can_replace_with_air_or_fluid")), n->k[4] = pred(jget(j, "can_replace_with_barrier"));
+    else if (!strcmp(t, "monster_room")) n->op = E_ROOM;
+    else if (!strcmp(t, "geode")) {
+        const J *b = jget(j, "blocks"), *l = jget(j, "layers"), *c = jget(j, "crack");
+        static const char *const p[] = {"filling_provider", "inner_layer_provider", "alternate_inner_layer_provider", "middle_layer_provider", "outer_layer_provider"};
+        n->op = E_GEODE, n->set = set_of(jget(b, "cannot_replace")), n->set2 = set_of(jget(b, "invalid_blocks")), n->i[0] = jnum(j, "invalid_blocks_threshold", 1);
+        for (int i = 0; i < 5; i++) n->k[i] = states(jget(b, p[i]));
+        n->kid = state_list(jget(b, "inner_placements"), n->i + 1), n->k[5] = ints(jget(j, "outer_wall_distance"));
+        N *g = n->k[6] = nnew(0);
+        g->d[0] = jnum(l, "filling", 1.7), g->d[1] = jnum(l, "inner_layer", 2.2), g->d[2] = jnum(l, "middle_layer", 3.2), g->k[0] = nnew(0), g->k[0]->d[0] = jnum(l, "outer_layer", 4.2);
+        g->f[0] = jnum(j, "use_alternate_layer0_chance", 0), g->f[1] = jnum(j, "use_potential_placements_chance", 0.35), g->i[0] = jnum(j, "placements_require_layer0_alternate", 1);
+        g->k[0]->d[1] = jnum(c, "generate_crack_chance", 1), g->k[0]->d[2] = jnum(c, "base_crack_size", 2), g->i[1] = jnum(c, "crack_point_offset", 2);
+        g->k[1] = jget(j, "distribution_points") ? ints(jget(j, "distribution_points")) : ints(json(&W.mem, strcpy(anew(&W.mem, 80), "{\"type\":\"uniform\",\"min_inclusive\":3,\"max_inclusive\":4}")));
+        g->k[2] = jget(j, "point_offset") ? ints(jget(j, "point_offset")) : ints(json(&W.mem, strcpy(anew(&W.mem, 80), "{\"type\":\"uniform\",\"min_inclusive\":1,\"max_inclusive\":2}")));
+        g->i[2] = jnum(j, "min_gen_offset", -16), g->i[3] = jnum(j, "max_gen_offset", 16), g->d[0] += 0, n->d[0] = jnum(j, "noise_multiplier", 0.05);
+        noise_build(n->ns, json(&W.mem, strcpy(anew(&W.mem, 80), "{\"base_octave\":-4,\"base_amplitude\":0.955388882960065}")), nullptr, W.seed);
+    } else if (!strcmp(t, "root_system")) {
+        n->op = E_ROOTS, n->k[0] = pred(jget(j, "allowed_tree_position")), n->k[1] = placed(jget(j, "feature")), n->k[2] = states(jget(j, "root_state_provider")), n->k[3] = states(jget(j, "hanging_root_state_provider"));
+        n->set = set_of(jget(j, "root_replaceable"));
+        static const char *const k[] = {"root_column_max_height", "required_vertical_space_for_tree", "allowed_vertical_water_for_tree", "level_test_distance", "max_level_deviation", "root_placement_attempts", "root_radius",
+                                        "hanging_root_placement_attempts", "hanging_root_radius", "hanging_roots_vertical_span"};
+        for (int i = 0; i < LEN(k); i++) n->i[i] = jnum(j, k[i], 0);
+    } else if (!strcmp(t, "speleothem")) {
+        n->op = E_DRIP, n->i[0] = state_of(jget(j, "base_block")), n->i[1] = state_of(jget(j, "pointed_block")), n->set = set_of(jget(j, "replaceable_blocks"));
+        n->f[0] = jnum(j, "chance_of_taller_generation", .2), n->f[1] = jnum(j, "chance_of_directional_spread", .7), n->f[2] = jnum(j, "chance_of_spread_radius2", .5), n->f[3] = jnum(j, "chance_of_spread_radius3", .5);
+    } else if (!strcmp(t, "speleothem_cluster")) {
+        n->op = E_CLUSTER, n->i[0] = state_of(jget(j, "base_block")), n->i[1] = state_of(jget(j, "pointed_block")), n->set = set_of(jget(j, "replaceable_blocks"));
+        n->k[0] = ints(jget(j, "height")), n->k[1] = ints(jget(j, "radius")), n->k[2] = ints(jget(j, "speleothem_block_layer_thickness")), n->k[3] = reals(jget(j, "wetness")), n->k[4] = reals(jget(j, "density"));
+        n->i[2] = jnum(j, "max_distance_from_edge_affecting_chance_of_speleothem", 1), n->i[3] = jnum(j, "floor_to_ceiling_search_range", 1), n->i[4] = jnum(j, "max_distance_from_center_affecting_height_bias", 1);
+        n->i[5] = jnum(j, "height_deviation", 1), n->i[6] = jnum(j, "max_stalagmite_stalactite_height_diff", 0), n->f[0] = jnum(j, "chance_of_speleothem_at_max_distance_from_center", 0);
+    } else if (!strcmp(t, "underwater_magma"))
+        n->op = E_MAGMA, n->i[0] = jnum(j, "floor_search_range", 5), n->i[1] = jnum(j, "placement_radius_around_floor", 1), n->f[0] = jnum(j, "placement_probability_per_valid_position", .5);
+    else F.missing++;
+    return n;
+}
+
+static bool place(const N *f, P3 p);
+
+static bool run(const N *f, const N *m, P3 p, const N *top) {
+    if (!m) return place(f->k[0], p);
+    bool any = false;
+    int n = 0;
+    P3 q = p;
+#define NEXT(at) (any |= run(f, m->next, at, top))
+    switch (m->op) {
+    case M_COUNT: n = val(m->k[0]); break;
+    case M_NOISELEVEL: n = simplex(&F.info, p.x / 200.0, p.z / 200.0) < m->d[0] ? m->i[0] : m->i[1]; break;
+    case M_NOISECOUNT: n = ceil((simplex(&F.info, p.x / m->d[0], p.z / m->d[0]) + m->d[1]) * m->i[0]); break;
+    case M_RARITY:
+    case M_CHANCE: n = dfloat() < m->f[0]; break;
+    case M_SQUARE: q.x += dint(16), q.z += dint(16), n = 1; break;
+    case M_HEIGHTMAP: q.y = top_at(m->i[0], p.x, p.z), n = q.y > MINY; break;
+    case M_RANGE: q.y = val(m->k[0]), n = 1; break;
+    case M_OFFSET: q.x += val(m->k[0]), q.y += val(m->k[1]), q.z += val(m->k[2]), n = 1; break;
+    case M_SCAN:
+        if (!test(m->k[1], q)) break;
+        for (int i = 0; i < m->i[1]; i++) {
+            if (test(m->k[0], q)) return NEXT(q);
+            q = go(q, m->i[0], 1);
+            if ((unsigned)(q.y - MINY) >= HEIGHT) return false;
+            if (!test(m->k[1], q)) break;
+        }
+        n = test(m->k[0], q);
+        break;
+    case M_WATER: n = top_at(H_WORLD, p.x, p.z) - top_at(H_FLOOR, p.x, p.z) <= m->i[0]; break;
+    case M_RELATIVE: {
+        i64 h = top_at(m->i[0], p.x, p.z);
+        n = h + m->i[1] <= p.y && p.y <= h + m->i[2];
+        break;
+    }
+    case M_CHOICE: {
+        N one = *nth(m->kid, dint(m->i[0]));
+        one.next = m->next;
+        return run(f, &one, p, top);
+    }
+    case M_PRED: n = test(m->k[0], p); break;
+    case M_BIOME: {
+        int b = biome_near(p);
+        n = !top || top->set[b >> 6] >> (b & 63) & 1;
+        break;
+    }
+    case M_CUBOID: {
+        int h = val(m->k[1]), w = val(m->k[0]), l = val(m->k[0]);
+        for (int x = 0; x < w; x++)
+            for (int y = 0; y < h; y++)
+                for (int z = 0; z < l; z++) {
+                    int e = (!x || x == w - 1) + (!y || y == h - 1) + (!z || z == l - 1);
+                    if ((e > 1 && !m->i[0]) || (!e && !m->i[1])) continue;
+                    NEXT(off(p, x, y, z));
+                }
+        return any;
+    }
+    }
+    for (int i = 0; i < n; i++) NEXT(q);
+    return any;
+}
+
+static bool put_feature(const N *f, P3 p) { return run(f, f->kid, p, nullptr); }
+
+static void set_clear(PSet *s) {
+    if (s->n) memset(s->h, 0, sizeof s->h);
+    s->n = 0;
+}
+
+static u32 set_slot(const PSet *s, P3 p) {
+    u32 h = ((u32)p.x * 73856093u ^ (u32)p.y * 19349663u ^ (u32)p.z * 83492791u) * 2654435761u >> 18;
+    while (s->h[h] && memcmp(s->p + s->h[h] - 1, &p, sizeof p)) h = (h + 1) & (SETMAX * 2 - 1);
+    return h;
+}
+
+static bool set_has(const PSet *s, P3 p) { return s->h[set_slot(s, p)]; }
+
+static void set_add(PSet *s, P3 p) {
+    u32 h = set_slot(s, p);
+    if (s->h[h] || s->n == SETMAX) return;
+    s->p[s->n++] = p, s->h[h] = s->n;
+}
+
+static int u64_cmp(const void *a, const void *b) { return (*(const u64 *)a > *(const u64 *)b) - (*(const u64 *)a < *(const u64 *)b); }
+
+static int set_list(const PSet *s, P3 *o) {
+    static _Thread_local u64 key[SETMAX];
+    u32 cap = 16;
+    while (s->n > cap * 3 / 4) cap *= 2;
+    for (int i = 0; i < s->n; i++) {
+        u32 h = ((u32)s->p[i].y + (u32)s->p[i].z * 31u) * 31u + (u32)s->p[i].x;
+        key[i] = (u64)(s->p[i].y - MINY) << 40 | (u64)((h ^ h >> 16) & (cap - 1)) << 16 | i;
+    }
+    qsort(key, s->n, sizeof *key, u64_cmp);
+    for (int i = 0; i < s->n; i++) o[i] = s->p[key[i] & 0xffff];
+    return s->n;
+}
+
+static bool tree_free(int st) { return air(st) || has(tag("replaceable_by_trees"), st); }
+static bool log_ok(const N *t, P3 p) { return tree_free(get(p)) || (t->k[0]->op == T_UPWARD && has(t->k[0]->set, get(p))); }
+static bool log_free(const N *t, P3 p) { return log_ok(t, p) || has(tag("logs"), get(p)); }
+
+static bool put_log(const N *t, P3 p, int d) {
+    if (!log_ok(t, p)) return false;
+    int s = pick_must(t->k[2], p);
+    set_add(&dc->logs, p), set(p, d < 0 ? s : axis_of(s, d));
+    return true;
+}
+
+static void put_soil(const N *t, P3 p) {
+    int s = pick(t->k[4], p);
+    if (s >= 0) set_add(&dc->logs, p), set(p, s);
+}
+
+static void put_end(P3 p, int r, bool wide) {
+    if (dc->nend < LEN(dc->ends)) dc->ends[dc->nend] = p, dc->endr[dc->nend] = r, dc->endw[dc->nend++] = wide;
+}
+
+static bool limb(const N *t, P3 a, P3 b, bool build) {
+    if (!build && !memcmp(&a, &b, sizeof a)) return true;
+    int d[3] = {b.x - a.x, b.y - a.y, b.z - a.z}, n = MAX(abs(d[0]), MAX(abs(d[1]), abs(d[2])));
+    float s[3] = {(float)d[0] / (float)n, (float)d[1] / (float)n, (float)d[2] / (float)n};
+    for (int i = 0; i <= n; i++) {
+        P3 p = off(a, floorf(.5f + (float)i * s[0]), floorf(.5f + (float)i * s[1]), floorf(.5f + (float)i * s[2]));
+        int x = abs(p.x - a.x), z = abs(p.z - a.z);
+        if (build) put_log(t, p, !MAX(x, z) ? UP : x == MAX(x, z) ? EAST : SOUTH);
+        else if (!log_free(t, p)) return false;
+    }
+    return true;
+}
+
+static void soil4(const N *t, P3 p) {
+    p.y--;
+    put_soil(t, p), put_soil(t, off(p, 1, 0, 0)), put_soil(t, off(p, 0, 0, 1)), put_soil(t, off(p, 1, 0, 1));
+}
+
+static void cherry_branch(const N *t, int h, P3 o, int dir, int start, bool stem) {
+    const N *k = t->k[0];
+    P3 c = off(o, 0, start, 0);
+    int end = h - 1 + val(k->k[3]);
+    bool out = stem || end < start;
+    P3 e = off(go(o, dir, val(k->k[1]) + out), 0, end, 0);
+    for (int i = 0; i < (out ? 2 : 1); i++) c = go(c, dir, 1), put_log(t, c, dir);
+    int v = e.y > c.y ? UP : DOWN;
+    for (int m; (m = abs(e.x - c.x) + abs(e.y - c.y) + abs(e.z - c.z));) {
+        bool up = dfloat() < (float)abs(e.y - c.y) / (float)m;
+        c = go(c, up ? v : dir, 1);
+        put_log(t, c, up ? -1 : dir);
+    }
+    put_end(off(e, 0, 1, 0), 0, false);
+}
+
+static void put_trunk(const N *t, int h, P3 o) {
+    const N *k = t->k[0];
+    P3 p = o, low = off(o, 0, -1, 0);
+    switch (k->op) {
+    case T_STRAIGHT:
+        put_soil(t, low);
+        for (int i = 0; i < h; i++) put_log(t, off(o, 0, i, 0), -1);
+        return put_end(off(o, 0, h, 0), 0, false);
+    case T_FORKING: {
+        put_soil(t, low);
+        int d = FLAT[dint(4)], bend = h - dint(4) - 1, n = 3 - dint(3), at = INT32_MIN;
+        for (int i = 0; i < h; i++) {
+            if (i >= bend && n > 0) p = go(p, d, 1), n--;
+            p.y = o.y + i;
+            if (put_log(t, p, -1)) at = p.y + 1;
+        }
+        if (at != INT32_MIN) put_end((P3){p.x, at, p.z}, 1, false);
+        int e = FLAT[dint(4)];
+        if (e == d) return;
+        p = o, at = INT32_MIN;
+        int s = bend - dint(2) - 1;
+        n = 1 + dint(3);
+        for (int i = s; i < h && n > 0; i++, n--) {
+            if (i < 1) continue;
+            p = go(p, e, 1), p.y = o.y + i;
+            if (put_log(t, p, -1)) at = p.y + 1;
+        }
+        if (at != INT32_MIN) put_end((P3){p.x, at, p.z}, 0, false);
+        return;
+    }
+    case T_GIANT:
+    case T_JUNGLE:
+        soil4(t, o);
+        for (int i = 0; i < h; i++) {
+            static const u8 at[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+            for (int c = 0; c < (i < h - 1 ? 4 : 1); c++) {
+                P3 q = off(o, at[c][0], i, at[c][1]);
+                if (log_free(t, q)) put_log(t, q, -1);
+            }
+        }
+        put_end(off(o, 0, h, 0), 0, true);
+        if (k->op == T_GIANT) return;
+        for (int y = h - 2 - dint(4); y > h / 2; y -= 2 + dint(4)) {
+            float a = dfloat() * 6.2831855f;
+            int x = 0, z = 0;
+            for (int i = 0; i < 5; i++) x = 1.5f + mcos(a) * (float)i, z = 1.5f + msin(a) * (float)i, put_log(t, off(o, x, y - 3 + i / 2, z), -1);
+            put_end(off(o, x, y, z), -2, false);
+        }
+        return;
+    case T_DARK: {
+        soil4(t, o);
+        int d = FLAT[dint(4)], bend = h - dint(4), n = 2 - dint(3), y = o.y + h - 1;
+        for (int i = 0; i < h; i++) {
+            if (i >= bend && n > 0) p = go(p, d, 1), n--;
+            p.y = o.y + i;
+            if (!air(get(p)) && !(blk[state_blk[get(p)]].flags & F_LEAF)) continue;
+            put_log(t, p, -1), put_log(t, off(p, 1, 0, 0), -1), put_log(t, off(p, 0, 0, 1), -1), put_log(t, off(p, 1, 0, 1), -1);
+        }
+        put_end((P3){p.x, y, p.z}, 0, true);
+        for (int x = -1; x <= 2; x++)
+            for (int z = -1; z <= 2; z++) {
+                if ((x >= 0 && x <= 1 && z >= 0 && z <= 1) || dint(3) > 0) continue;
+                int l = dint(3) + 2;
+                for (int i = 0; i < l; i++) put_log(t, (P3){o.x + x, y - i - 1, o.z + z}, -1);
+                put_end((P3){o.x + x, y, o.z + z}, 0, false);
+            }
+        return;
+    }
+    case T_FANCY: {
+        int H = h + 2, stem = floor(H * 0.618), per = MIN(1, (int)floor(1.382 + pow(H / 13.0, 2))), limit = o.y + stem, base[256], n = 0;
+        put_soil(t, low);
+        P3 at[256];
+        at[n] = off(o, 0, H - 5, 0), base[n++] = limit;
+        for (int y = H - 5; y >= 0; y--) {
+            float half = (float)H / 2.0f, d = half - (float)y, r = sqrtf(half * half - d * d);
+            if ((float)y < (float)H * .3f) continue;
+            if (d == 0) r = half;
+            else if (fabsf(d) >= half) r = 0;
+            r *= .5f;
+            for (int i = 0; i < per; i++) {
+                double l = (double)r * ((double)dfloat() + 0.328), a = (double)(dfloat() * 2.0f) * M_PI;
+                P3 q = off(o, floor(l * sin(a) + 0.5), y - 1, floor(l * cos(a) + 0.5));
+                if (!limb(t, q, off(q, 0, 5, 0), false)) continue;
+                int dx = o.x - q.x, dz = o.z - q.z;
+                double w = q.y - sqrt(dx * dx + dz * dz) * 0.381;
+                P3 b = {o.x, w > limit ? limit : (int)w, o.z};
+                if (limb(t, b, q, false) && n < LEN(at)) at[n] = q, base[n++] = b.y;
+            }
+        }
+        limb(t, o, off(o, 0, stem, 0), true);
+        for (int i = 0; i < n; i++) {
+            P3 b = {o.x, base[i], o.z};
+            if (memcmp(&b, at + i, sizeof b) && base[i] - o.y >= H * 0.2) limb(t, b, at[i], true);
+        }
+        for (int i = 0; i < n; i++)
+            if (base[i] - o.y >= H * 0.2) put_end(at[i], 0, false);
+        return;
+    }
+    case T_BENDING: {
+        int d = FLAT[dint(4)];
+        put_soil(t, low);
+        for (int i = 0; i <= h - 1; i++) {
+            if (i + 1 >= h - 1 + dint(2)) p = go(p, d, 1);
+            if (tree_free(get(p))) put_log(t, p, -1);
+            if (i >= k->i[3]) put_end(p, 0, false);
+            p.y++;
+        }
+        int n = val(k->k[0]);
+        for (int i = 0; i <= n; i++) {
+            if (tree_free(get(p))) put_log(t, p, -1);
+            put_end(p, 0, false), p = go(p, d, 1);
+        }
+        return;
+    }
+    case T_UPWARD:
+        for (int i = 0; i < h; i++) {
+            p = off(o, 0, i, 0);
+            if (put_log(t, p, -1) && i < h - 1 && dfloat() < k->f[0]) {
+                int d = FLAT[dint(4)], l = val(k->k[1]), s = MAX(0, l - val(k->k[1]) - 1), n = val(k->k[0]), y = p.y + s;
+                P3 q = p;
+                for (int c = s; c < h && n > 0; c++, n--) {
+                    if (c < 1) continue;
+                    q = go(q, d, 1), q.y = p.y + c, y = q.y;
+                    if (put_log(t, q, -1)) y++;
+                    put_end(q, 0, false);
+                }
+                if (y - p.y > 1) put_end((P3){q.x, y, q.z}, 0, false), put_end((P3){q.x, y - 2, q.z}, 0, false);
+            }
+            if (i == h - 1) put_end(off(o, 0, h, 0), 0, false);
+        }
+        return;
+    case T_CHERRY: {
+        put_soil(t, low);
+        int a = MAX(0, h - 1 + val(k->k[2])), b = MAX(0, h - 1 + val(k->k[4]));
+        b += b >= a;
+        int n = val(k->k[0]), top = n == 3 ? h : n >= 2 ? MAX(a, b) + 1 : a + 1;
+        for (int i = 0; i < top; i++) put_log(t, off(o, 0, i, 0), -1);
+        if (n == 3) put_end(off(o, 0, top, 0), 0, false);
+        int d = FLAT[dint(4)];
+        cherry_branch(t, h, o, d, a, a < top - 1);
+        if (n >= 2) cherry_branch(t, h, o, d ^ 1, b, b < top - 1);
+        return;
+    }
+    case T_POPLAR: {
+        put_soil(t, low);
+        int fork = h - val(k->k[0]);
+        for (int i = 0; i < h; i++) {
+            put_log(t, off(o, 0, i, 0), -1);
+            int d[6], m = 0;
+            dirs_shuffled(d, 63);
+            for (int c = 0; c < 6; c++)
+                if (d[c] > 1) d[m++] = d[c];
+            if (fork - 1 == i)
+                for (int c = 0, n = val(k->k[1]); c < n && c < 4; c++) put_log(t, go(off(o, 0, i, 0), d[c], 1), d[c]);
+        }
+        return put_end(off(o, 0, fork, 0), 0, false);
+    }
+    }
+}
+
+static bool put_leaf(const N *t, P3 p) {
+    int o = get(p);
+    if (state_is(o, "persistent", "true") || !tree_free(o)) return false;
+    int s = pick_must(t->k[3], p);
+    s = with(s, "waterlogged", watery(o) && source(o) ? "true" : "false");
+    set_add(&dc->leaves, p), set(p, s);
+    return true;
+}
+
+static bool leaf_skip(const N *l, int x, int y, int z, int r, bool wide) {
+    if (l->op == L_DARK && !y && wide && (x == -r || x >= r) && (z == -r || z >= r)) return true;
+    x = wide ? MIN(abs(x), abs(x - 1)) : abs(x), z = wide ? MIN(abs(z), abs(z - 1)) : abs(z);
+    bool corner = x == r && z == r;
+    switch (l->op) {
+    case L_BLOB: return corner && (!dint(2) || !y);
+    case L_BUSH: return corner && !dint(2);
+    case L_SPRUCE:
+    case L_PINE: return corner && r > 0;
+    case L_ACACIA: return !y ? (x > 1 || z > 1) && x && z : corner && r > 0;
+    case L_FANCY: return (x + .5f) * (x + .5f) + (z + .5f) * (z + .5f) > r * r;
+    case L_JUNGLE:
+    case L_MEGAPINE: return x + z >= 7 || x * x + z * z > r * r;
+    case L_DARK: return y == -1 && !wide ? corner : y == 1 && x + z > r * 2 - 2;
+    case L_CHERRY:
+        if (y == -1 && (x == r || z == r) && dfloat() < l->f[0]) return true;
+        if (r > 2) return corner || (x + z > r * 2 - 2 && dfloat() < l->f[1]);
+        return corner && dfloat() < l->f[1];
+    }
+    return false;
+}
+
+static void leaf_row(const N *t, P3 p, int r, int y, bool wide) {
+    for (int x = -r; x <= r + wide; x++)
+        for (int z = -r; z <= r + wide; z++)
+            if (!leaf_skip(t->k[1], x, y, z, r, wide)) put_leaf(t, off(p, x, y, z));
+}
+
+static bool leaf_hang(const N *t, P3 p, P3 stem, float chance) {
+    return abs(p.x - stem.x) + abs(p.y - stem.y) + abs(p.z - stem.z) < 7 && dfloat() <= chance && put_leaf(t, p);
+}
+
+static void leaf_row_hanging(const N *t, P3 p, int r, int y, bool wide) {
+    leaf_row(t, p, r, y, wide);
+    for (int i = 0; i < 4; i++) {
+        int d = FLAT[i], w = turn(d);
+        P3 c = go(go(off(p, 0, y - 1, 0), w, r + (wide && w & 1)), d, -r);
+        for (int k = -r; k < r + wide; k++, c = go(c, d, 1))
+            if (set_has(&dc->leaves, off(c, 0, 1, 0)) && leaf_hang(t, c, off(p, 0, -1, 0), t->k[1]->f[2])) leaf_hang(t, off(c, 0, -1, 0), off(p, 0, -1, 0), t->k[1]->f[3]);
+    }
+}
+
+static bool rhomb(int r, int x, int z, int y, int h, bool flip, int hole) {
+    bool cut = flip ? (x > 0 && z > 0) || (x < 0 && z < 0) : (x > 0 && z < 0) || (x < 0 && z > 0), part = h - 1 == y || h - 2 == y;
+    return abs(x) + abs(z) <= r * 2 - ((cut ? r - 1 : part ? r + 1 : r) + hole);
+}
+
+static void poplar_row(const N *t, P3 p, int r, int y, bool wide, int h, bool flip) {
+    for (int x = -r; x <= r + wide; x++)
+        for (int z = -r; z <= r + wide; z++) {
+            if ((h - 1 == y || h - 2 == y) && (abs(x) == r || abs(z) == r)) continue;
+            int hole = dfloat() <= t->k[1]->f[0];
+            if (rhomb(r, x, z, y, h, flip, hole)) put_leaf(t, off(p, x, y, z));
+        }
+}
+
+static void put_foliage(const N *t, P3 at, int extra, bool wide, int h, int radius) {
+    const N *l = t->k[1];
+    int o = val(l->k[1]), r = radius + extra;
+    P3 up = off(at, 0, o, 0);
+    switch (l->op) {
+    case L_BLOB:
+        for (int y = o; y >= o - h; y--) leaf_row(t, at, MAX(r - 1 - y / 2, 0), y, wide);
+        break;
+    case L_BUSH:
+        for (int y = o; y >= o - h; y--) leaf_row(t, at, r - 1 - y, y, wide);
+        break;
+    case L_FANCY:
+        for (int y = o; y >= o - h; y--) leaf_row(t, at, radius + (y != o && y != o - h), y, wide);
+        break;
+    case L_SPRUCE:
+        for (int y = o, c = dint(2), m = 1, z = 0; y >= -h; y--) {
+            leaf_row(t, at, c, y, wide);
+            if (c >= m) c = z, z = 1, m = MIN(m + 1, r);
+            else c++;
+        }
+        break;
+    case L_PINE:
+        for (int y = o, c = 0; y >= o - h; y--) {
+            leaf_row(t, at, c, y, wide);
+            if (c >= 1 && y == o - h + 1) c--;
+            else if (c < r) c++;
+        }
+        break;
+    case L_ACACIA: leaf_row(t, up, r, -1 - h, wide), leaf_row(t, up, radius - 1, -h, wide), leaf_row(t, up, r - 1, 0, wide); break;
+    case L_JUNGLE: {
+        int n = wide ? h : 1 + dint(2);
+        for (int y = o; y >= o - n; y--) leaf_row(t, at, r + 1 - y, y, wide);
+        break;
+    }
+    case L_MEGAPINE:
+        for (int y = at.y - h + o, last = 0; y <= at.y + o; y++) {
+            int d = at.y - y, w = r + (int)floorf((float)d / (float)h * 3.5f);
+            leaf_row(t, (P3){at.x, y, at.z}, d > 0 && w == last && !(y & 1) ? w + 1 : w, 0, wide);
+            last = w;
+        }
+        break;
+    case L_DARK:
+        leaf_row(t, up, radius + 2, -1, wide);
+        if (!wide) return leaf_row(t, up, radius + 1, 0, wide);
+        leaf_row(t, up, radius + 3, 0, wide), leaf_row(t, up, radius + 2, 1, wide);
+        if (dbool()) leaf_row(t, up, radius, 2, wide);
+        break;
+    case L_SPREAD:
+        for (int i = 0; i < l->i[0]; i++) {
+            int v[6];
+            for (int k = 0; k < 6; k++) v[k] = dint(k / 2 == 1 ? h : radius);
+            put_leaf(t, off(at, v[0] - v[1], v[2] - v[3], v[4] - v[5]));
+        }
+        break;
+    case L_CHERRY:
+        r--;
+        leaf_row(t, up, r - 2, h - 3, wide), leaf_row(t, up, r - 1, h - 4, wide);
+        for (int y = h - 5; y >= 0; y--) leaf_row(t, up, r, y, wide);
+        leaf_row_hanging(t, up, r, -1, wide), leaf_row_hanging(t, up, r - 1, -2, wide);
+        break;
+    case L_POPLAR: {
+        bool flip = dbool();
+        r--;
+        poplar_row(t, up, r - 2, h - 1, wide, h, flip), poplar_row(t, up, r - 1, h - 2, wide, h, flip), poplar_row(t, up, r - 1, h - 3, wide, h, flip);
+        for (int y = h - 4; y >= 1; y--) poplar_row(t, up, r, y, wide, h, flip);
+        for (int x = -r; x <= r + wide; x++)
+            for (int z = -r; z <= r + wide; z++) {
+                P3 q = off(up, x, h - 4, z);
+                if (!rhomb(r, x, z, h - 4, h, flip, 2) || !((!z && r - abs(x) >= 4) || (!x && r - abs(z) >= 4)) || get(q) != pick_must(t->k[3], q)) continue;
+                set_add(&dc->leaves, q), set(q, axis_of(pick_must(t->k[2], q), z ? SOUTH : EAST));
+            }
+        poplar_row(t, up, r - 1, 0, wide, h, flip), poplar_row(t, up, CLAMP(r - 2, 1, 2), -1, wide, h, flip);
+        break;
+    }
+    }
+}
+
+static bool root_ok(const N *r, P3 p) { return tree_free(get(p)) || has(r->set, get(p)); }
+
+static bool grow_roots(const N *r, P3 p, int d, P3 o, P3 *v, int *n, int depth) {
+    int most = r->i[1], wide = r->i[0], dist = abs(p.x - o.x) + abs(p.y - o.y) + abs(p.z - o.z), c = 0;
+    if (depth == most || *n > most) return false;
+    P3 low = off(p, 0, -1, 0), side = go(p, d, 1), q[2];
+    if (dist > wide - 3 && dist <= wide) {
+        q[c++] = low;
+        if (dfloat() < r->f[0]) q[c++] = off(side, 0, -1, 0);
+    } else if (dist > wide || dfloat() < r->f[0]) q[c++] = low;
+    else q[c++] = dbool() ? side : low;
+    for (int i = 0; i < c; i++) {
+        if (!root_ok(r, q[i])) continue;
+        v[(*n)++] = q[i];
+        if (!grow_roots(r, q[i], d, o, v, n, depth + 1)) return false;
+    }
+    return true;
+}
+
+static int soaked(P3 p, int s) { return with(s, "waterlogged", watery(get(p)) ? "true" : "false"); }
+
+static bool put_roots(const N *r, P3 p, P3 o) {
+    P3 all[128];
+    int n = 0;
+    for (P3 q = p; q.y < o.y; q.y++)
+        if (!root_ok(r, q)) return false;
+    all[n++] = off(o, 0, -1, 0);
+    for (int i = 0; i < 4; i++) {
+        P3 one[24], q = go(o, FLAT[i], 1);
+        int m = 0;
+        if (!grow_roots(r, q, FLAT[i], o, one, &m, 0)) return false;
+        memcpy(all + n, one, m * sizeof *one), n += m, all[n++] = q;
+    }
+    for (int i = 0; i < n; i++) {
+        P3 q = all[i], a = off(q, 0, 1, 0);
+        if (has(r->set2, get(q))) {
+            set_add(&dc->roots, q), set(q, soaked(q, pick_must(r->k[2], q)));
+            continue;
+        }
+        if (!root_ok(r, q)) continue;
+        set_add(&dc->roots, q), set(q, soaked(q, pick_must(r->k[1], q)));
+        if (r->k[3] && dfloat() < r->f[1] && empty(a)) set_add(&dc->roots, a), set(a, soaked(a, pick_must(r->k[3], a)));
+    }
+    return true;
+}
+
+static void deco_set(P3 p, int st) { set_add(&dc->extra, p), set(p, st); }
+static void put_vine(P3 p, int d) { deco_set(p, with(vine_, SIDE[d], "true")); }
+static bool shelf(P3 p) { return is(get(p), shelf_mushroom_); }
+
+static bool shelf_near(P3 p) {
+    for (int i = 0; i < 4; i++)
+        if (shelf(go(p, FLAT[i], 1))) return true;
+    return false;
+}
+
+static bool shelf_fits(P3 p) {
+    if (!(blk[state_blk[get(p)]].flags & F_REPL) || is(get(p), S_WATER)) return false;
+    for (int i = 0; i < 4; i++)
+        if (is(get(go(p, FLAT[i], 1)), S_WATER)) return false;
+    return true;
+}
+
+static void put_shelf(P3 p, int d) { deco_set(p, put_prop(with(shelf_mushroom_, "facing", SIDE[d]), "age", dint(2))); }
+
+static void moss_hanger(P3 p) {
+    for (; empty(off(p, 0, -1, 0)) && !(dfloat() < .5f); p.y--) deco_set(p, with(pale_hanging_moss_, "tip", "false"));
+    deco_set(p, with(pale_hanging_moss_, "tip", "true"));
+}
+
+static int side_pick(int dirs) {
+    int n = 0;
+    for (int d = dirs; d; d /= 8) n++;
+    for (int k = n - 1 - dint(n); k--;) dirs /= 8;
+    return dirs % 8 - 1;
+}
+
+static void soil_circle(const N *a, P3 p) {
+    for (int x = -2; x <= 2; x++)
+        for (int z = -2; z <= 2; z++) {
+            if (abs(x) == 2 && abs(z) == 2) continue;
+            for (int y = 2; y >= -3; y--) {
+                P3 q = off(p, x, y, z);
+                int s = pick(a->k[0], q);
+                if (s >= 0) {
+                    deco_set(q, s);
+                    break;
+                }
+                if (!empty(q) && y < 0) break;
+            }
+        }
+}
+
+static void decorate_tree(const N *a) {
+    P3 *logs = dc->list[0], *leaves = dc->list[1], *roots = dc->list[2];
+    int nl = dc->nlist[0], nf = dc->nlist[1], nr = dc->nlist[2];
+    static _Thread_local P3 mix[SETMAX * 2];
+    switch (a->op) {
+    case A_GROUND:
+    case A_LITTER: {
+        int n = 0;
+        if (!nr || (nl && roots[0].y == logs[0].y)) memcpy(mix, logs, nl * sizeof *mix), n = nl;
+        if (nr) memcpy(mix + n, roots, nr * sizeof *mix), n += nr;
+        if (!n) return;
+        int y = mix[0].y;
+        if (a->op == A_GROUND) {
+            for (int i = 0; i < n; i++) {
+                P3 p = mix[i];
+                if (p.y != y) continue;
+                soil_circle(a, off(p, -1, 0, -1)), soil_circle(a, off(p, 2, 0, -1)), soil_circle(a, off(p, -1, 0, 2)), soil_circle(a, off(p, 2, 0, 2));
+                for (int k = 0; k < 5; k++) {
+                    int v = dint(64), x = v % 8, z = v / 8;
+                    if (!x || x == 7 || !z || z == 7) soil_circle(a, off(p, x - 3, 0, z - 3));
+                }
+            }
+            return;
+        }
+        int lo[2] = {mix[0].x, mix[0].z}, hi[2] = {mix[0].x, mix[0].z}, r = a->i[2], h = a->i[3];
+        for (int i = 0; i < n; i++)
+            if (mix[i].y == y) lo[0] = MIN(lo[0], mix[i].x), hi[0] = MAX(hi[0], mix[i].x), lo[1] = MIN(lo[1], mix[i].z), hi[1] = MAX(hi[1], mix[i].z);
+        for (int i = 0; i < a->i[1]; i++) {
+            int x = drange(lo[0] - r, hi[0] + r), v = drange(y - h, y + h), z = drange(lo[1] - r, hi[1] + r);
+            P3 p = {x, v + 1, z};
+            int s = get(p), b = get(off(p, 0, -1, 0));
+            if ((air(s) || is(s, vine_)) && (phys(b), model.solid[b]) && top_at(H_NOLEAF, x, z) <= p.y) deco_set(p, pick_must(a->k[0], p));
+        }
+        return;
+    }
+    case A_LEAVES: {
+        static _Thread_local PSet used;
+        set_clear(&used);
+        memcpy(mix, leaves, nf * sizeof *mix), shuffle(mix, nf);
+        for (int i = 0; i < nf; i++) {
+            int d = side_pick(a->i[0]);
+            P3 p = go(mix[i], d, 1);
+            if (set_has(&used, p) || dfloat() >= a->f[0]) continue;
+            bool ok = true;
+            for (int k = 1; ok && k <= a->i[3]; k++) ok = empty(go(mix[i], d, k));
+            if (!ok) continue;
+            for (int x = -a->i[1]; x <= a->i[1]; x++)
+                for (int y = -a->i[2]; y <= a->i[2]; y++)
+                    for (int z = -a->i[1]; z <= a->i[1]; z++) set_add(&used, off(p, x, y, z));
+            deco_set(p, pick_must(a->k[0], p));
+        }
+        return;
+    }
+    case A_LOGS:
+        memcpy(mix, logs, nl * sizeof *mix), shuffle(mix, nl);
+        for (int i = 0; i < nl; i++) {
+            P3 p = go(mix[i], side_pick(a->i[0]), 1);
+            if (dfloat() <= a->f[0] && empty(p)) deco_set(p, pick_must(a->k[0], p));
+        }
+        return;
+    case A_BEES: {
+        if (!nl || dfloat() >= a->f[0]) return;
+        int y = nf ? MAX(leaves[0].y - 1, logs[0].y + 1) : MIN(logs[0].y + 1 + dint(3), logs[nl - 1].y), n = 0;
+        for (int i = 0; i < nl; i++)
+            for (int k = 1; logs[i].y == y && k < 4; k++) mix[n++] = go(logs[i], FLAT[k], 1);
+        if (n) shuffle(mix, n);
+        for (int i = 0; i < n; i++)
+            if (empty(mix[i]) && empty(go(mix[i], SOUTH, 1))) {
+                deco_set(mix[i], with(bee_nest_, "facing", "south"));
+                for (int k = 2 + dint(2); k--;) dint(599);
+                break;
+            }
+        return;
+    }
+    case A_COCOA:
+        if (dfloat() >= a->f[0]) return;
+        for (int i = 0; i < nl && logs[i].y - logs[0].y <= 2; i++)
+            for (int k = 0; k < 4; k++) {
+                if (dfloat() > .25f) continue;
+                P3 p = go(logs[i], FLAT[k] ^ 1, 1);
+                if (empty(p)) deco_set(p, with(put_prop(cocoa_, "age", dint(3)), "facing", SIDE[FLAT[k]]));
+            }
+        return;
+    case A_HEART:
+        if (!nl || dfloat() >= a->f[0]) return;
+        memcpy(mix, logs, nl * sizeof *mix), shuffle(mix, nl);
+        for (int i = 0; i < nl; i++) {
+            bool in = true;
+            for (int d = 0; in && d < 6; d++) in = has(tag("logs"), get(go(mix[i], d, 1)));
+            if (!in) continue;
+            deco_set(mix[i], with(with(creaking_heart_, "creaking_heart_state", "dormant"), "natural", "true"));
+            break;
+        }
+        return;
+    case A_LEAFVINE:
+        for (int i = 0; i < nf; i++)
+            for (int k = 0; k < 4; k++) {
+                static const u8 d[4] = {WEST, EAST, NORTH, SOUTH};
+                P3 p = go(leaves[i], d[k], 1);
+                if (dfloat() >= a->f[0] || !empty(p)) continue;
+                put_vine(p, d[k] ^ 1);
+                for (int c = 4; p.y--, c > 0 && empty(p); c--) put_vine(p, d[k] ^ 1);
+            }
+        return;
+    case A_TRUNKVINE:
+        for (int i = 0; i < nl; i++)
+            for (int k = 0; k < 4; k++) {
+                static const u8 d[4] = {WEST, EAST, NORTH, SOUTH};
+                P3 p = go(logs[i], d[k], 1);
+                if (dint(3) > 0 && empty(p)) put_vine(p, d[k] ^ 1);
+            }
+        return;
+    case A_MOSS: {
+        if (!nl) return;
+        memcpy(mix, logs, nl * sizeof *mix), shuffle(mix, nl);
+        P3 low = mix[0];
+        for (int i = 1; i < nl; i++)
+            if (mix[i].y < low.y) low = mix[i];
+        if (dfloat() < a->f[2]) place(a->k[1], off(low, 0, 1, 0));
+        for (int i = 0; i < nl + nf; i++) {
+            P3 p = off(i < nl ? logs[i] : leaves[i - nl], 0, -1, 0);
+            if (dfloat() < a->f[i < nl] && empty(p)) moss_hanger(p);
+        }
+        return;
+    }
+    case A_SHELF:
+        if (dfloat() >= a->f[0] || !nl) return;
+        if (logs[0].y == logs[nl - 1].y) {
+            bool x = logs[0].x != logs[nl - 1].x;
+            for (int i = 0; i < nl; i++)
+                for (int k = 0; k < 2; k++) {
+                    int d = (x ? NORTH : EAST) ^ k;
+                    if (dfloat() > .25f) continue;
+                    P3 p = go(logs[i], d, 1);
+                    if (shelf_fits(p) && !shelf_near(p) && !shelf_near(logs[i])) put_shelf(p, d);
+                }
+            return;
+        }
+        int d = FLAT[dint(4)], two[2] = {d, turn(d)};
+        for (int i = 0; i < nl; i++)
+            for (int k = 0; logs[i].y - logs[0].y >= 1 && logs[i].y - logs[0].y <= 4 && k < 2; k++) {
+                P3 p = go(logs[i], two[k], 1);
+                if (dfloat() > .25f || !shelf_fits(p) || shelf(off(p, 0, -1, 0))) continue;
+                put_shelf(p, two[k]);
+                break;
+            }
+    }
+}
+
+static void run_decorators(const N *a) {
+    dc->nlist[0] = set_list(&dc->logs, dc->list[0]), dc->nlist[1] = set_list(&dc->leaves, dc->list[1]), dc->nlist[2] = set_list(&dc->roots, dc->list[2]);
+    for (; a; a = a->next) decorate_tree(a);
+}
+
+static void sets_clear(void) { set_clear(&dc->logs), set_clear(&dc->leaves), set_clear(&dc->roots), set_clear(&dc->extra); }
+
+static bool tree(const N *t, P3 p) {
+    const N *k = t->k[0], *l = t->k[1], *z = t->k[5];
+    sets_clear(), dc->nend = 0;
+    int h = k->i[0] + dint(k->i[1] + 1);
+    h += dint(k->i[2] + 1);
+    int fh = l->op == L_ACACIA ? 0 : l->op == L_DARK ? 4 : l->op == L_SPRUCE ? MAX(4, h - val(l->k[2])) : val(l->k[2]), r = val(l->k[0]);
+    if (l->op == L_PINE) r += dint(MAX(h - fh + 1, 1));
+    P3 o = t->k[6] ? off(p, 0, val(t->k[6]->k[0]), 0) : p;
+    if (MIN(p.y, o.y) < MINY + 1 || MAX(p.y, o.y) + h + 1 > MINY + HEIGHT) return false;
+    int most = h;
+    for (int y = 0; y <= h + 1 && most == h; y++) {
+        int s = y < z->i[0] ? z->i[2] : !z->op || y >= h - z->i[1] ? z->i[4] : z->i[3];
+        for (int x = -s; x <= s && most == h; x++)
+            for (int w = -s; w <= s; w++) {
+                P3 q = off(o, x, y, w);
+                if (log_free(t, q) && (t->i[0] || !is(get(q), vine_))) continue;
+                most = y - 2;
+                break;
+            }
+    }
+    if (most < h && most < t->i[1]) return false;
+    if (t->k[6] && !put_roots(t->k[6], p, o)) return false;
+    put_trunk(t, most, o);
+    for (int i = 0; i < dc->nend; i++) put_foliage(t, dc->ends[i], dc->endr[i], dc->endw[i], fh, r);
+    if (!dc->logs.n && !dc->leaves.n) return false;
+    if (t->kid) run_decorators(t->kid);
+    static _Thread_local P3 q[2][SETMAX];
+    int n = dc->logs.n;
+    memcpy(q[0], dc->logs.p, n * sizeof **q);
+    for (int d = 1, c = 0; d < 7 && n; d++, c ^= 1) {
+        int m = 0;
+        for (int i = 0; i < n; i++)
+            for (int e = 0; e < 6; e++) {
+                P3 a = go(q[c][i], e, 1);
+                int s = get(a);
+                const Blk *b = blk + state_blk[s];
+                if (!(b->flags & F_LEAF) || state_val(b, s, 0) + 1 <= d) continue;
+                set(a, put_prop(s, "distance", d - 1));
+                if (m < SETMAX) q[!c][m++] = a;
+            }
+        n = m;
+    }
+    return true;
+}
+
+static P3 put_fallen(const N *t, P3 p, int d) {
+    int s = pick_must(t->k[0], p);
+    set(p, d < 0 ? s : axis_of(s, d)), set_add(&dc->logs, p);
+    return p;
+}
+
+static bool on_ground(P3 p) { return sturdy(get(off(p, 0, -1, 0)), UP); }
+
+static void fallen(const N *t, P3 o) {
+    sets_clear(), put_fallen(t, o, -1);
+    if (t->k[2]) run_decorators(t->k[2]);
+    int d = FLAT[dint(4)], n = val(t->k[1]) - 2, gap = 0;
+    P3 p = off(go(o, d, 2 + dint(2)), 0, 1, 0);
+    for (int i = 0; i < 6 && !(tree_free(get(p)) && on_ground(p)); i++) p.y--;
+    for (int i = 0; i < n; i++) {
+        P3 q = go(p, d, i);
+        if (!tree_free(get(q))) return;
+        gap = on_ground(q) ? 0 : gap + 1;
+        if (gap > 2) return;
+    }
+    sets_clear();
+    for (int i = 0; i < n; i++) put_fallen(t, go(p, d, i), d);
+    if (t->k[3]) run_decorators(t->k[3]);
+}
+
+static int face_dirs(int *o, int mask, int skip) {
+    static const u8 order[6] = {UP, DOWN, NORTH, EAST, SOUTH, WEST};
+    int n = 0;
+    for (int i = 0; i < 6; i++)
+        if (mask >> order[i] & 1 && order[i] != skip) o[n++] = order[i];
+    for (int i = n; i > 1; i--) {
+        int k = dint(i), t = o[i - 1];
+        o[i - 1] = o[k], o[k] = t;
+    }
+    return n;
+}
+
+static int face_state(int block, P3 p, int d) {
+    int s = get(p);
+    if ((is(s, block) && state_is(s, SIDE[d], "true")) || !attach(get(go(p, d, 1)), d ^ 1)) return -1;
+    return with(is(s, block) ? s : with(block, "waterlogged", watery(s) && source(s) ? "true" : "false"), SIDE[d], "true");
+}
+
+static bool face_grow(const N *f, P3 p, const int *d, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!has(f->set, get(go(p, d[i], 1)))) continue;
+        int s = face_state(f->i[0], p, d[i]);
+        if (s < 0) return false;
+        set(p, s);
+        if (dfloat() >= f->f[0]) return true;
+        int e[6], m = dirs_shuffled(e, 63);
+        for (int k = 0; k < m; k++) {
+            if (e[k] >> 1 == d[i] >> 1 || state_is(s, SIDE[e[k]], "true")) continue;
+            P3 at[3] = {p, go(p, e[k], 1), go(go(p, e[k], 1), d[i], 1)};
+            int face[3] = {e[k], d[i], e[k] ^ 1};
+            for (int t = 0; t < 3; t++) {
+                int o = get(at[t]), v;
+                if (!(air(o) || is(o, f->i[0]) || (is(o, S_WATER) && source(o))) || (v = face_state(f->i[0], at[t], face[t])) < 0) continue;
+                return set(at[t], v), true;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static int carpet_sides(int s, P3 p) {
+    bool base = state_is(s, "base", "true");
+    int up = get(off(p, 0, 1, 0)), dn = get(off(p, 0, -1, 0));
+    for (int i = 0; i < 4; i++) {
+        const char *k = SIDE[FLAT[i]], *v = attach(get(go(p, FLAT[i], 1)), FLAT[i] ^ 1) ? "low" : "none";
+        if (*v == 'l' && is(up, s) && !state_is(up, k, "none") && !state_is(up, "base", "true")) v = "tall";
+        if (*v == 'l' && !base && is(dn, s) && state_is(dn, k, "none")) v = "none";
+        s = with(s, k, v);
+    }
+    return s;
+}
+
+static void put_carpet(P3 p) {
+    P3 up = off(p, 0, 1, 0);
+    set(p, carpet_sides(pale_moss_carpet_, p));
+    int o = get(up);
+    if (is(o, pale_moss_carpet_) ? state_is(o, "base", "true") : !(air(o) || blk[state_blk[o]].flags & F_REPL)) return;
+    int s = carpet_sides(with(pale_moss_carpet_, "base", "false"), up);
+    u32 r = mix13((u64)p.x << 40 ^ (u64)(u32)p.z << 12 ^ p.y ^ W.seed);
+    bool any = false;
+    for (int i = 0; i < 4; i++) {
+        if (r >> i & 1) s = with(s, SIDE[FLAT[i]], "none");
+        any |= !state_is(s, SIDE[FLAT[i]], "none");
+    }
+    if (any && s != o) set(up, s), set(p, carpet_sides(get(p), p));
+}
+
+static bool put_block(const N *f, P3 p) {
+    int s = pick(f->k[0], p);
+    if (s < 0 || !survives(s, p)) return false;
+    int g = grows[state_blk[s]];
+    if (is(s, pale_moss_carpet_)) return put_carpet(p), true;
+    if (g != G_DOUBLE && g != G_TALLSEA && g != G_SMALLDRIP) return set(p, s), true;
+    P3 up = off(p, 0, 1, 0);
+    int a = get(up);
+    if (!air(a) && !((phys(s) & (PH_WATER | PH_FLUID | PH_SOURCE)) == (phys(a) & (PH_WATER | PH_FLUID | PH_SOURCE)) && blk[state_blk[a]].flags & F_REPL)) return false;
+    set(p, with(soaked(p, s), "half", "lower")), set(up, with(soaked(up, s), "half", "upper"));
+    return true;
+}
+
+static bool column(const N *f, P3 p) {
+    int h[16], n = 0, all = 0, at = 0;
+    for (const N *l = f->kid; l; l = l->next) all += h[n++] = val(l->k[0]);
+    if (!all) return false;
+    while (at < all && test(f->k[0], go(p, f->i[0], at + 1))) at++;
+    for (int i = f->i[1] ? 0 : n - 1, cut = all - at; cut > 0 && i >= 0 && i < n; i += f->i[1] ? 1 : -1) {
+        int m = MIN(h[i], cut);
+        cut -= m, h[i] -= m;
+    }
+    n = 0;
+    for (const N *l = f->kid; l; l = l->next, n++)
+        for (int i = 0; i < h[n]; i++, p = go(p, f->i[0], 1)) set(p, pick_must(l->k[1], p));
+    return true;
+}
+
+static bool ore(const N *f, P3 p) {
+    enum { MAX = 64, SIDE_MAX = 32 };
+    int size = f->i[0], n = 0;
+    float a = dfloat() * 3.1415927f, r = (float)size / 8.0f;
+    int pad = ceilf((((float)size / 16.0f) * 2.0f + 1.0f) / 2.0f), wide = 2 * ((int)ceilf(r) + pad);
+    double sx = sin((double)a) * (double)r, sz = cos((double)a) * (double)r, y0 = p.y + dint(3) - 2, y1 = p.y + dint(3) - 2, v[MAX][4], most = 0;
+    int bx = p.x - (int)ceilf(r) - pad, by = p.y - 2 - pad, bz = p.z - (int)ceilf(r) - pad;
+    if (size > MAX || wide > SIDE_MAX) die("ore vein is too large");
+    bool any = false;
+    for (int z = 0; !any && z < wide; z++)
+        for (int x = 0; !any && x < wide; x++) any = by <= top_at(H_FLOOR_WG, bx + x, bz + z);
+    if (!any) return false;
+    for (int i = 0; i < size; i++) {
+        float t = (float)i / (float)size;
+        double w = ddouble() * size / 16.0;
+        v[i][0] = p.x + sx + (double)t * ((p.x - sx) - (p.x + sx)), v[i][1] = y0 + (double)t * (y1 - y0), v[i][2] = p.z + sz + (double)t * ((p.z - sz) - (p.z + sz));
+        v[i][3] = ((double)(msin(3.1415927f * t) + 1.0f) * w + 1) / 2, most = fmax(most, v[i][3]);
+    }
+    double dx = (p.x - sx) - (p.x + sx), dz = (p.z - sz) - (p.z + sz), dy = y1 - y0, step = sqrt(dx * dx + dy * dy + dz * dz) / size;
+    for (int i = 0; i < size - 1; i++)
+        for (int k = i + 1; v[i][3] > 0 && k < size; k++) {
+            if (v[k][3] <= 0) continue;
+            double l = (k - i) * step, d = v[i][3] - v[k][3];
+            if (d * d > l * l) {
+                if (d > 0) v[k][3] = -1;
+                else {
+                    v[i][3] = -1;
+                    break;
+                }
+            }
+            if (l > most) break;
+        }
+    int lo[SIDE_MAX][SIDE_MAX], hi[SIDE_MAX][SIDE_MAX];
+    for (int x = 0; x < wide; x++)
+        for (int z = 0; z < wide; z++) lo[x][z] = INT32_MAX, hi[x][z] = INT32_MIN;
+    for (int i = 0; i < size; i++) {
+        double w = v[i][3], x = v[i][0], y = v[i][1], z = v[i][2];
+        if (w < 0) continue;
+        int x0 = MAX((int)floor(x - w), bx), z0 = MAX((int)floor(z - w), bz), x1 = CLAMP((int)floor(x + w), x0, bx + wide - 1), z1 = CLAMP((int)floor(z + w), z0, bz + wide - 1);
+        for (int cx = x0; cx <= x1; cx++) {
+            double ex = cx + 0.5 - x, left = w * w - ex * ex;
+            for (int cz = z0; left > 0 && cz <= z1; cz++) {
+                double ez = cz + 0.5 - z, q = left - ez * ez;
+                if (q <= 0) continue;
+                q = sqrt(q);
+                int a0 = MAX((int)floor(y - 0.5 - q) + 1, MINY), a1 = MIN((int)ceil(y - 0.5 + q) - 1, MINY + HEIGHT - 1);
+                if (a0 <= a1) lo[cx - bx][cz - bz] = MIN(lo[cx - bx][cz - bz], a0), hi[cx - bx][cz - bz] = MAX(hi[cx - bx][cz - bz], a1);
+            }
+        }
+    }
+    for (int x = 0; x < wide; x++)
+        for (int z = 0; z < wide; z++)
+            for (int y = lo[x][z]; lo[x][z] != INT32_MAX && y <= hi[x][z]; y++) {
+                P3 q = {bx + x, y, bz + z};
+                if (!inside(q)) continue;
+                for (const N *t = f->kid; t; t = t->next) {
+                    if (!test(t->k[0], q)) continue;
+                    bool ok = f->f[0] <= 0 || (f->f[0] < 1 && dfloat() >= f->f[0]);
+                    for (int d = 0, bad = 0; !ok && !bad; d++)
+                        if (d == 6) ok = true;
+                        else bad = empty(go(q, d, 1));
+                    if (ok) set(q, t->i[0]), n++;
+                    break;
+                }
+            }
+    return n;
+}
+
+static bool mushroom(const N *f, P3 p) {
+    int h = dint(3) + 4, r = f->i[0];
+    if (!dint(12)) h *= 2;
+    if (p.y < MINY + 1 || p.y + h + 1 > MINY + HEIGHT - 1 || !test(f->k[2], off(p, 0, -1, 0))) return false;
+    for (int y = 0; y <= h; y++) {
+        int w = f->op == E_BROWN && y > 3 ? r : 0;
+        for (int x = -w; x <= w; x++)
+            for (int z = -w; z <= w; z++) {
+                int s = get(off(p, x, y, z));
+                if (!air(s) && !(blk[state_blk[s]].flags & F_LEAF)) return false;
+            }
+    }
+#define GROW(at, st) do { P3 q_ = at; int s_ = st; if (empty(q_) || has(tag("replaceable_by_mushrooms"), get(q_))) set(q_, s_); } while (0)
+#define SIDES(s, u, w, e, n, z) with(with(with(with(with(s, "up", u ? "true" : "false"), "west", w ? "true" : "false"), "east", e ? "true" : "false"), "north", n ? "true" : "false"), "south", z ? "true" : "false")
+    for (int y = f->op == E_BROWN ? h : h - 3; y <= h; y++) {
+        int w = f->op == E_BROWN || y < h ? r : r - 1, in = r - 2;
+        for (int x = -w; x <= w; x++)
+            for (int z = -w; z <= w; z++) {
+                bool ex = abs(x) == w, ez = abs(z) == w;
+                int c = pick_must(f->k[0], p);
+                if (f->op == E_BROWN) {
+                    if (ex && ez) continue;
+                    c = SIDES(c, true, (x == -w || (ez && x == 1 - w)), (x == w || (ez && x == w - 1)), (z == -w || (ex && z == 1 - w)), (z == w || (ex && z == w - 1)));
+                } else {
+                    if (y < h && ex == ez) continue;
+                    c = SIDES(c, (y >= h - 1), (x < -in), (x > in), (z < -in), (z > in));
+                }
+                GROW(off(p, x, y, z), c);
+            }
+    }
+    for (int y = 0; y < h; y++) GROW(off(p, 0, y, 0), pick_must(f->k[1], p));
+    return true;
+}
+
+static int hash_order(P3 *p, int n) {
+    P3 t[1024];
+    u64 key[1024];
+    u32 cap = 16;
+    while (n > cap * 3 / 4) cap *= 2;
+    for (int i = 0; i < n; i++) {
+        u32 h = ((u32)p[i].y + (u32)p[i].z * 31u) * 31u + (u32)p[i].x;
+        key[i] = (u64)((h ^ h >> 16) & (cap - 1)) << 16 | i, t[i] = p[i];
+    }
+    qsort(key, n, sizeof *key, u64_cmp);
+    for (int i = 0; i < n; i++) p[i] = t[key[i] & 0xffff];
+    return n;
+}
+
+static bool patch(const N *f, P3 p) {
+    P3 v[1024], w[1024];
+    int rx = val(f->k[3]) + 1, rz = val(f->k[3]) + 1, d = f->i[1], n = 0;
+    for (int x = -rx; x <= rx; x++)
+        for (int z = -rz; z <= rz; z++) {
+            bool ex = abs(x) == rx, ez = abs(z) == rz;
+            if ((ex && ez) || ((ex || ez) && (f->f[1] == 0 || dfloat() > f->f[1]))) continue;
+            P3 q = off(p, x, 0, z);
+            for (int i = 0; empty(q) && i < f->i[2]; i++) q = go(q, d, 1);
+            for (int i = 0; !empty(q) && i < f->i[2]; i++) q = go(q, d ^ 1, 1);
+            P3 g = go(q, d, 1), top = g;
+            if (!empty(q) || !sturdy(get(g), d ^ 1)) continue;
+            int deep = val(f->k[2]);
+            bool ok = true;
+            if (f->f[0] > 0 && dfloat() < f->f[0]) deep++;
+            for (int i = 0; i < deep; i++) {
+                int s = pick_must(f->k[0], g), o = get(g);
+                if (is(s, o)) continue;
+                if (!has(f->set, o)) {
+                    ok = i;
+                    break;
+                }
+                set(g, s), g = go(g, d, 1);
+            }
+            if (ok && n < LEN(v)) v[n++] = top;
+        }
+    hash_order(v, n);
+    if (f->i[0]) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            bool out = false;
+            for (int k = 0; k < 5 && !out; k++) {
+                int e = k < 4 ? FLAT[k] : DOWN;
+                out = !sturdy(get(go(v[i], e, 1)), e ^ 1);
+            }
+            if (!out) w[m++] = v[i];
+        }
+        n = hash_order(w, m), memcpy(v, w, n * sizeof *v);
+        for (int i = 0; i < n; i++) set(v[i], S_WATER);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!(f->f[2] > 0 && dfloat() < f->f[2])) continue;
+        P3 q = go(f->i[0] ? off(v[i], 0, -1, 0) : v[i], d ^ 1, 1);
+        if (put_feature(f->k[1], q) && f->i[0]) set(v[i], with(get(v[i]), "waterlogged", "true"));
+    }
+    return n;
+}
+
+static bool spike(const N *f, P3 p) {
+#define ICY(q) do { P3 i_ = q; if (empty(i_) || test(f->k[1], i_)) set(i_, f->i[0]); } while (0)
+    while (empty(p) && p.y > MINY + 2) p.y--;
+    if (!test(f->k[0], p)) return false;
+    p.y += dint(4);
+    int h = dint(4) + 7, w = h / 4 + dint(2);
+    if (w > 1 && !dint(60)) p.y += 10 + dint(30);
+    for (int y = 0; y < h; y++) {
+        float r = (1.0f - (float)y / (float)h) * (float)w;
+        int c = ceilf(r);
+        for (int x = -c; x <= c; x++)
+            for (int z = -c; z <= c; z++) {
+                float a = abs(x) - .25f, b = abs(z) - .25f;
+                if (((x || z) && a * a + b * b > r * r) || ((abs(x) == c || abs(z) == c) && dfloat() > .75f)) continue;
+                ICY(off(p, x, y, z));
+                if (y && c > 1) ICY(off(p, x, -y, z));
+            }
+    }
+    w = CLAMP(w - 1, 0, 1);
+    for (int x = -w; x <= w; x++)
+        for (int z = -w; z <= w; z++) {
+            P3 q = off(p, x, -1, z);
+            for (int n = abs(x) == 1 && abs(z) == 1 ? dint(5) : 50; q.y > 50 && (empty(q) || test(f->k[1], q) || get(q) == f->i[0]);) {
+                set(q, f->i[0]), q.y--;
+                if (--n <= 0) q.y -= dint(5) + 1, n = dint(5);
+            }
+        }
+    return true;
+}
+
+static bool lake(const N *f, P3 p) {
+    static _Thread_local bool m[18][18][10];
+    if (p.y <= MINY + 4) return false;
+    p = off(p, -8, -4, -8);
+    memset(m, 0, sizeof m);
+    for (int n = dint(4) + 4; n--;) {
+        double w = ddouble() * 6 + 3, h = ddouble() * 4 + 2, l = ddouble() * 6 + 3, a = ddouble() * (16 - w - 2) + 1 + w / 2, b = ddouble() * (8 - h - 4) + 2 + h / 2, c = ddouble() * (16 - l - 2) + 1 + l / 2;
+        for (int x = 1; x < 15; x++)
+            for (int z = 1; z < 15; z++)
+                for (int y = 1; y < 7; y++) {
+                    double dx = (x - a) / (w / 2), dy = (y - b) / (h / 2), dz = (z - c) / (l / 2);
+                    if (dx * dx + dy * dy + dz * dz < 1) m[x + 1][z + 1][y + 1] = true;
+                }
+    }
+#define EDGE(x, z, y) (!m[x + 1][z + 1][y + 1] && (m[x + 2][z + 1][y + 1] || m[x][z + 1][y + 1] || m[x + 1][z + 2][y + 1] || m[x + 1][z][y + 1] || m[x + 1][z + 1][y + 2] || m[x + 1][z + 1][y]))
+#define EACH for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++) for (int y = 0; y < 8; y++)
+    int fl = pick_must(f->k[0], p);
+    EACH {
+        if (!EDGE(x, z, y)) continue;
+        P3 q = off(p, x, y, z);
+        int s = get(q);
+        if ((y >= 4 && blk[state_blk[s]].flags & (F_WATER | F_LAVA)) || (y < 4 && !solid(s) && s != fl) || !test(f->k[2], q)) return false;
+    }
+    EACH if (m[x + 1][z + 1][y + 1] && test(f->k[3], off(p, x, y, z))) set(off(p, x, y, z), y < 4 ? fl : cave_air_);
+    int edge = pick_must(f->k[1], p);
+    if (!air(edge)) EACH {
+        P3 q = off(p, x, y, z);
+        if (EDGE(x, z, y) && (y < 4 || dint(2)) && solid(get(q)) && test(f->k[4], q)) set(q, edge);
+    }
+    if (is(fl, S_WATER))
+        for (int x = 0; x < 16; x++)
+            for (int z = 0; z < 16; z++) {
+                P3 q = off(p, x, 4, z);
+                if (freezes(q, q) && test(f->k[3], q)) set(q, ice_);
+            }
+    return true;
+}
+
+static bool room(P3 p) {
+    const u64 *keep = tag("features_cannot_replace");
+    int w = dint(2) + 2, l = dint(2) + 2, open = 0;
+    for (int x = -w - 1; x <= w + 1; x++)
+        for (int y = -1; y <= 4; y++)
+            for (int z = -l - 1; z <= l + 1; z++) {
+                P3 q = off(p, x, y, z);
+                if ((y == -1 || y == 4) && !solid(get(q))) return false;
+                open += !y && (abs(x) == w + 1 || abs(z) == l + 1) && empty(q) && empty(off(q, 0, 1, 0));
+            }
+    if (open < 1 || open > 5) return false;
+#define SAFE(q, st) do { P3 r_ = q; int v_ = st; if (!has(keep, get(r_))) set(r_, v_); } while (0)
+    for (int x = -w - 1; x <= w + 1; x++)
+        for (int y = 3; y >= -1; y--)
+            for (int z = -l - 1; z <= l + 1; z++) {
+                P3 q = off(p, x, y, z);
+                int s = get(q);
+                if (abs(x) == w + 1 || y == -1 || abs(z) == l + 1) {
+                    if (q.y >= MINY && !solid(get(off(q, 0, -1, 0)))) set(q, cave_air_);
+                    else if (solid(s) && !is(s, chest_)) SAFE(q, y == -1 && dint(4) ? mossy_cobblestone_ : cobblestone_);
+                } else if (!is(s, chest_) && !is(s, spawner_)) SAFE(q, cave_air_);
+            }
+    for (int i = 0; i < 2; i++)
+        for (int k = 0; k < 3; k++) {
+            int x = dint(w * 2 + 1) - w, z = dint(l * 2 + 1) - l, n = 0, wall = 0;
+            P3 q = off(p, x, 0, z);
+            if (!empty(q)) continue;
+            for (int d = 0; d < 4; d++)
+                if (solid(get(go(q, FLAT[d], 1)))) n++, wall = FLAT[d];
+            if (n != 1) continue;
+            SAFE(q, with(chest_, "facing", SIDE[wall ^ 1]));
+            dlong();
+            break;
+        }
+    SAFE(p, spawner_);
+    dint(4);
+    return true;
+}
+
+static bool geode(const N *f, P3 p) {
+    const N *g = f->k[6], *c = g->k[0];
+    const u64 *keep = f->set;
+    P3 pt[8], crack[3], bud[4096];
+    int n = MIN(val(g->k[1]), (int)LEN(pt)), add[8], bad = 0, nc = 0, nb = 0;
+    double wide = (double)n / f->k[5]->i[1], fill = 1 / sqrt(g->d[0]), in = 1 / sqrt(g->d[1] + wide), mid = 1 / sqrt(g->d[2] + wide), out = 1 / sqrt(c->d[0] + wide);
+    double split = 1 / sqrt(c->d[2] + ddouble() / 2 + (n > 3 ? wide : 0));
+    bool cut = (double)dfloat() < c->d[1];
+    for (int i = 0; i < n; i++) {
+        int x = val(f->k[5]), y = val(f->k[5]), z = val(f->k[5]);
+        pt[i] = off(p, x, y, z);
+        int s = get(pt[i]);
+        if ((air(s) || has(f->set2, s)) && ++bad > f->i[0]) return false;
+        add[i] = val(g->k[2]);
+    }
+    if (cut) {
+        int s = dint(4), o = n * 2 + 1;
+        for (; nc < 3; nc++) crack[nc] = off(p, s == 0 || s == 2 ? o : 0, (int[]){7, 5, 1}[nc], s == 1 || s == 2 ? o : 0);
+    }
+#define DIST(a, b, e) (1 / sqrt((double)((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) + (e)))
+    for (int z = g->i[2]; z <= g->i[3]; z++)
+        for (int y = g->i[2]; y <= g->i[3]; y++)
+            for (int x = g->i[2]; x <= g->i[3]; x++) {
+                P3 q = off(p, x, y, z);
+                double w = (double)noise(f->ns, q.x, q.y, q.z) * f->d[0], s = 0, t = 0;
+                for (int i = 0; i < n; i++) s += DIST(q, pt[i], add[i]) + w;
+                if (s < out) continue;
+                for (int i = 0; i < nc; i++) t += DIST(q, crack[i], g->i[1]) + w;
+                if (s >= fill) SAFE(q, pick_must(f->k[0], q));
+                else if (cut && t >= split) SAFE(q, S_AIR);
+                else if (s >= in) {
+                    bool alt = (double)dfloat() < (double)g->f[0];
+                    SAFE(q, pick_must(f->k[alt ? 2 : 1], q));
+                    if ((!g->i[0] || alt) && (double)dfloat() < (double)g->f[1] && nb < LEN(bud)) bud[nb++] = q;
+                } else SAFE(q, pick_must(f->k[s >= mid ? 3 : 4], q));
+            }
+    for (int i = 0; i < nb; i++) {
+        int s = nth(f->kid, dint(f->i[1]))->i[0];
+        for (int d = 0; d < 6; d++) {
+            P3 q = go(bud[i], d, 1);
+            int o = get(q);
+            if (!air(o) && !(is(o, S_WATER) && source(o))) continue;
+            SAFE(q, with(with(s, "facing", SIDE[d]), "waterlogged", air(o) ? "false" : "true"));
+            break;
+        }
+    }
+    return true;
+}
+
+static bool roots_system(const N *f, P3 p) {
+    if (!empty(p)) return false;
+    P3 q = p;
+    for (int i = 0; i < f->i[0]; i++) {
+        q.y++;
+        if (top_at(H_WORLD, q.x, q.z) < q.y) break;
+        bool ok = test(f->k[0], q);
+        for (int k = 1; ok && k <= f->i[1]; k++) {
+            int s = get(off(q, 0, k, 0));
+            ok = air(s) || (k + 1 <= f->i[2] && watery(s));
+        }
+        for (int k = 0; ok && f->i[3] > 0 && k < 4; k++) {
+            P3 a = go(q, FLAT[k], f->i[3]);
+            ok = !empty(off(a, 0, -f->i[4], 0)) && empty(off(a, 0, f->i[4], 0));
+        }
+        if (!ok) continue;
+        int b = get(off(q, 0, -1, 0));
+        if (is(b, S_LAVA) || !solid(b)) break;
+        if (!put_feature(f->k[1], q)) continue;
+        for (int y = p.y; y < p.y + i; y++)
+            for (int k = 0; k < f->i[5]; k++) {
+                int r = f->i[6], x = dint(r), z;
+                x -= dint(r), z = dint(r), z -= dint(r);
+                P3 a = {p.x + x, y, p.z + z};
+                if (has(f->set, get(a))) set(a, pick_must(f->k[2], a));
+            }
+        for (int k = 0; k < f->i[7]; k++) {
+            int r = f->i[8], h = f->i[9], x = dint(r), y, z;
+            x -= dint(r), y = dint(h), y -= dint(h), z = dint(r), z -= dint(r);
+            P3 a = off(p, x, y, z);
+            if (!empty(a)) continue;
+            int s = pick_must(f->k[3], a);
+            if (survives(s, a) && sturdy(get(off(a, 0, 1, 0)), DOWN)) set(a, s);
+        }
+        break;
+    }
+    return true;
+}
+
+static bool wet_or_air(P3 p) { return empty(p) || is(get(p), S_WATER); }
+
+static bool scan(P3 p, int range, int d, int *y) {
+    for (int i = 1; i < range && wet_or_air(p); i++) p = go(p, d, 1);
+    return *y = p.y, !wet_or_air(p);
+}
+
+static bool put_base(const N *f, P3 p) { return has(f->set, get(p)) && (set(p, f->i[0]), true); }
+
+static void grow_spike(const N *f, P3 p, int d, int n, bool merge) {
+    int b = get(go(p, d ^ 1, 1));
+    if (!is(b, f->i[0]) && !has(f->set, b)) return;
+    for (int i = n; i > 0; i--, p = go(p, d, 1))
+        set(p, with(with(with(f->i[1], "vertical_direction", SIDE[d]), "thickness", i == 1 ? merge ? "tip_merge" : "tip" : i == 2 ? "frustum" : i == n ? "base" : "middle"), "waterlogged",
+                    watery(get(p)) ? "true" : "false"));
+}
+
+static bool dripstone(const N *f, P3 p) {
+    P3 a = off(p, 0, 1, 0), b = off(p, 0, -1, 0);
+    bool up = is(get(a), f->i[0]) || has(f->set, get(a)), dn = is(get(b), f->i[0]) || has(f->set, get(b));
+    if (!up && !dn) return false;
+    int d = up && dn ? dbool() ? DOWN : UP : up ? DOWN : UP;
+    P3 root = go(p, d ^ 1, 1);
+    put_base(f, root);
+    for (int i = 0; i < 4; i++) {
+        if (dfloat() > f->f[1]) continue;
+        P3 q = go(root, FLAT[i], 1);
+        put_base(f, q);
+        if (dfloat() > f->f[2]) continue;
+        put_base(f, q = go(q, dint(6), 1));
+        if (dfloat() <= f->f[3]) put_base(f, go(q, dint(6), 1));
+    }
+    grow_spike(f, p, d, dfloat() < f->f[0] && wet_or_air(go(p, d, 1)) ? 2 : 1, false);
+    return true;
+}
+
+static float real(const N *n) {
+    if (!n->op) return n->f[0];
+    if (n->op == 1) return n->f[0] + dfloat() * (n->f[1] - n->f[0]);
+    return CLAMP(n->f[0] + (float)dnormal() * n->f[1], n->f[2], n->f[3]);
+}
+
+static int spike_height(const N *f, int x, int z, float dense, int h) {
+    if (dfloat() > dense) return 0;
+    float mean = mapd(CLAMP(abs(x) + abs(z), 0, f->i[4]), 0, f->i[4], h / 2.0, 0);
+    return CLAMP(mean + (float)dnormal() * (float)f->i[5], 0.f, (float)h);
+}
+
+static bool cluster(const N *f, P3 p) {
+    if (!wet_or_air(p)) return false;
+    int h = val(f->k[0]);
+    float wet = real(f->k[3]), dense = real(f->k[4]);
+    int rx = val(f->k[1]), rz = val(f->k[1]);
+    for (int x = -rx; x <= rx; x++)
+        for (int z = -rz; z <= rz; z++) {
+            double odds = (float)mapd(CLAMP(MIN(rx - abs(x), rz - abs(z)), 0, f->i[2]), 0, f->i[2], f->f[0], 1);
+            P3 c = off(p, x, 0, z);
+            int top, low, a = 0, b = 0;
+            if (!wet_or_air(c)) continue;
+            bool ht = scan(c, f->i[3], UP, &top), hl = scan(c, f->i[3], DOWN, &low);
+            if (!ht && !hl) continue;
+#define AT(y_) ((P3){c.x, y_, c.z})
+            if (dfloat() < wet && hl) {
+                P3 w = AT(low);
+                int s = get(w);
+                bool ok = !is(s, S_WATER) && !is(s, f->i[0]) && !is(s, f->i[1]) && !watery(get(off(w, 0, 1, 0)));
+                for (int k = 0; ok && k < 5; k++) {
+                    int o = get(go(w, k < 4 ? FLAT[k] : DOWN, 1));
+                    ok = has(tag("base_stone_overworld"), o) || watery(o);
+                }
+                if (ok) set(w, S_WATER), low--;
+            }
+            bool hang = ddouble() < odds;
+            if (ht && hang && !is(get(AT(top)), S_LAVA)) {
+                for (int k = 0, n = val(f->k[2]); k < n && put_base(f, AT(top + k)); k++);
+                a = spike_height(f, x, z, dense, hl ? MIN(h, top - low) : h);
+            }
+            bool rise = ddouble() < odds;
+            if (hl && rise && !is(get(AT(low)), S_LAVA)) {
+                for (int k = 0, n = val(f->k[2]); k < n && put_base(f, AT(low - k)); k++);
+                b = ht ? MAX(0, a + drange(-f->i[6], f->i[6])) : spike_height(f, x, z, dense, h);
+            }
+            if (ht && hl && top - a <= low + b) {
+                int m = nextin(MAX(top - a, low + 1), MIN(low + b, top - 1) + 1);
+                a = top - m, b = m - 1 - low;
+            }
+            int na = 0, nb = 0;
+            while (ht && na < a && wet_or_air(AT(top - 1 - na))) na++;
+            while (hl && nb < b && wet_or_air(AT(low + 1 + nb))) nb++;
+            a = ht ? na : a, b = hl ? nb : b;
+            bool merge = dbool() && a > 0 && b > 0 && ht && hl && a + b == top - low - 1;
+            if (ht) grow_spike(f, AT(top - 1), DOWN, a, merge);
+            if (hl) grow_spike(f, AT(low + 1), UP, b, merge);
+        }
+    return true;
+}
+
+static bool magma(const N *f, P3 p) {
+    int y, n = 0, r = f->i[1];
+    if (!is(get(p), S_WATER)) return false;
+    P3 q = p, v[256];
+    for (int i = 1; i < f->i[0] && is(get(q), S_WATER); i++) q.y--;
+    if (is(get(q), S_WATER)) return false;
+    y = q.y;
+    for (int z = -r; z <= r; z++)
+        for (int k = -r; k <= r; k++)
+            for (int x = -r; x <= r; x++) {
+                if (dfloat() >= f->f[0]) continue;
+                P3 a = {p.x + x, y + k, p.z + z};
+                bool ok = !wet_or_air(a) && phys(get(off(a, 0, -1, 0))) >> UP & 1;
+                for (int d = 0; ok && d < 4; d++) ok = phys(get(go(a, FLAT[d], 1))) >> (FLAT[d] ^ 1) & 1;
+                if (ok && n < LEN(v)) set(a, magma_block_), v[n++] = a;
+            }
+    return n;
+}
+
+static bool place(const N *f, P3 p) {
+    bool any = false;
+    switch (f->op) {
+    case E_BLOCK: return put_block(f, p);
+    case E_COLUMN: return column(f, p);
+    case E_DISK: {
+        int r = val(f->k[2]);
+        for (int z = -r; z <= r; z++)
+            for (int x = -r; x <= r; x++)
+                for (int y = f->i[0]; x * x + z * z <= r * r && y >= -f->i[0]; y--) {
+                    P3 q = off(p, x, y, z);
+                    int s = test(f->k[1], q) ? pick(f->k[0], q) : -1;
+                    if (s >= 0) set(q, s), any = true;
+                }
+        return any;
+    }
+    case E_SELECT:
+        for (const N *e = f->kid; e; e = e->next)
+            if (dfloat() < e->f[0]) return put_feature(e->k[0], p);
+        return put_feature(f->k[0], p);
+    case E_COIN: return put_feature(f->k[!dbool()], p);
+    case E_SIMPLE: {
+        int n = 0;
+        for (const N *e = f->kid; e; e = e->next) n++;
+        return put_feature(nth(f->kid, dint(n))->k[0], p);
+    }
+    case E_WEIGHTED: {
+        const N *e = f->kid;
+        for (int r = dint(f->i[0]); (r -= e->i[0]) >= 0;) e = e->next;
+        return put_feature(e->k[0], p);
+    }
+    case E_SEQ:
+        for (const N *e = f->kid; e; e = e->next)
+            if (!put_feature(e->k[0], p)) return false;
+        return true;
+    case E_OVERLAY:
+        for (const N *e = f->kid; e; e = e->next) any |= put_feature(e->k[0], p);
+        return any;
+    case E_ORE: return ore(f, p);
+    case E_SPRING: {
+        int rock = 0, hole = 0, s = get(p);
+        if (!has(f->set, get(off(p, 0, 1, 0))) || (f->i[1] && !has(f->set, get(off(p, 0, -1, 0)))) || !(air(s) || has(f->set, s))) return false;
+        for (int d = 0; d < 6; d++)
+            if (d != UP) rock += has(f->set, get(go(p, d, 1))), hole += empty(go(p, d, 1));
+        if (rock != f->i[2] || hole != f->i[3]) return false;
+        return set(p, f->i[0]), true;
+    }
+    case E_FREEZE:
+        for (int x = 0; x < 16; x++)
+            for (int z = 0; z < 16; z++) {
+                P3 q = off(p, x, 0, z);
+                q.y = top_at(H_MOTION, q.x, q.z);
+                P3 b = off(q, 0, -1, 0);
+                int bio = biome_near(q);
+                float t = temperature(bio, q);
+                if (freezes(q, b)) set(b, ice_);
+                if (!W.biome[bio].wet || t >= .15f || !(empty(q) || is(get(q), snow_)) || !survives(snow_, q)) continue;
+                set(q, snow_), set(b, with(get(b), "snowy", "true"));
+            }
+        return true;
+    case E_BAMBOO: {
+        if (!empty(p)) return false;
+        if (!survives(bamboo_, p)) return true;
+        int h = dint(12) + 5, y = 0;
+        if (dfloat() < f->f[0]) {
+            int r = dint(4) + 1;
+            for (int x = -r; x <= r; x++)
+                for (int z = -r; z <= r; z++) {
+                    P3 q = {p.x + x, 0, p.z + z};
+                    q.y = top_at(H_WORLD, q.x, q.z) - 1;
+                    if (x * x + z * z <= r * r && has(tag("beneath_bamboo_podzol_replaceable"), get(q))) set(q, podzol_);
+                }
+        }
+        int s = with(bamboo_, "age", "1");
+        for (; y < h && empty(off(p, 0, y, 0)); y++) set(off(p, 0, y, 0), s);
+        if (y >= 3) set(off(p, 0, y, 0), with(with(s, "leaves", "large"), "stage", "1")), set(off(p, 0, y - 1, 0), with(s, "leaves", "large")), set(off(p, 0, y - 2, 0), with(s, "leaves", "small"));
+        return true;
+    }
+    case E_VINES:
+        for (int d = UP; empty(p) && d <= EAST; d++)
+            if (attach(get(go(p, d, 1)), d ^ 1)) return set(p, with(vine_, SIDE[d], "true")), true;
+        return false;
+    case E_BROWN:
+    case E_RED: return mushroom(f, p);
+    case E_FALLEN: return fallen(f, p), true;
+    case E_TREE: return tree(f, p);
+    case E_BLOB:
+        while (p.y > MINY + 3 && !test(f->k[0], off(p, 0, -1, 0))) p.y--;
+        if (p.y <= MINY + 3) return false;
+        for (int i = 0; i < 3; i++) {
+            int a = dint(2), b = dint(2), c = dint(2);
+            float r = (float)(a + b + c) * .333f + .5f;
+            for (int x = -a; x <= a; x++)
+                for (int y = -b; y <= b; y++)
+                    for (int z = -c; z <= c; z++)
+                        if (x * x + y * y + z * z <= r * r) set(off(p, x, y, z), f->i[0]);
+            a = dint(2), b = dint(2), c = dint(2), p = off(p, a - 1, -b, c - 1);
+        }
+        return true;
+    case E_PATCH: return patch(f, p);
+    case E_SPREAD:
+        set(p, pick_must(f->k[0], p));
+        for (int n = val(f->k[2]); n-- > 0;) {
+            int x = val(f->k[3]), y = val(f->k[4]), z = val(f->k[3]), m = 0;
+            P3 q = off(p, x, y, z);
+            if (!test(f->k[1], q)) continue;
+            for (int d = 0; d < 6 && m < 2; d++) m += has(f->set, get(go(q, d, 1)));
+            if (m == 1) set(q, pick_must(f->k[0], q));
+        }
+        return true;
+    case E_PILE: {
+        if (p.y < MINY + 5) return false;
+        int a = 2 + dint(2), b = 2 + dint(2);
+        for (int z = -b; z <= b; z++)
+            for (int y = 0; y < 2; y++)
+                for (int x = -a; x <= a; x++) {
+                    float u = dfloat() * 10.0f;
+                    u -= dfloat() * 6.0f;
+                    if ((float)(x * x + z * z) > u && (double)dfloat() >= 0.031) continue;
+                    P3 q = off(p, x, y, z), g = off(q, 0, -1, 0);
+                    if (empty(q) && (strcmp(blk[state_blk[get(g)]].name, "dirt_path") ? sturdy(get(g), UP) : dbool())) set(q, pick_must(f->k[0], q));
+                }
+        return true;
+    }
+    case E_FACES: {
+        if (!wet_or_air(p)) return false;
+        int d[6], e[6], n = face_dirs(d, f->i[2], -1);
+        if (face_grow(f, p, d, n)) return true;
+        for (int i = 0; i < n; i++) {
+            int m = face_dirs(e, f->i[2], d[i] ^ 1);
+            P3 q = go(p, d[i], 1);
+            if ((wet_or_air(q) || is(get(q), f->i[0])) && face_grow(f, q, e, m)) return true;
+        }
+        return false;
+    }
+    case E_SPIKE: return spike(f, p);
+    case E_LAKE: return lake(f, p);
+    case E_ROOM: return room(p);
+    case E_GEODE: return geode(f, p);
+    case E_ROOTS: return roots_system(f, p);
+    case E_DRIP: return dripstone(f, p);
+    case E_CLUSTER: return cluster(f, p);
+    case E_MAGMA: return magma(f, p);
+    }
+    return false;
+}
+
+static u8 links[768][768];
+
+static void link_visit(int i, int n, u8 *seen, int *out, int *no) {
+    if (seen[i]) return;
+    seen[i] = 1;
+    for (int k = 0; k < n; k++)
+        if (links[i][k]) link_visit(k, n, seen, out, no);
+    out[(*no)++] = i;
+}
+
+static int int_cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+static void features_init(void) {
+    static int node[768], out[768];
+    static u8 seen[768];
+    static u64 where[768][2];
+    static N *top[768];
+    memset(&F, 0, sizeof F), memset(tags, 0, sizeof tags), memset(links, 0, sizeof links), memset(seen, 0, sizeof seen), memset(where, 0, sizeof where);
+    ntags = 0;
+    grows_init();
+#define X(n) n##_ = ST(#n);
+    KEEP(X)
+#undef X
+    static const char *const used[] = {"supports_vegetation", "supports_dry_vegetation", "supports_sugar_cane", "supports_cactus", "supports_lily_pad", "cannot_support_seagrass", "cannot_support_kelp",
+        "supports_bamboo", "supports_azalea", "supports_mangrove_propagule", "supports_hanging_mangrove_propagule", "supports_big_dripleaf", "supports_small_dripleaf", "support_override_cactus_flower",
+        "cannot_support_snow_layer", "support_override_snow_layer", "replaceable_by_trees", "logs", "replaceable_by_mushrooms", "features_cannot_replace", "beneath_bamboo_podzol_replaceable", "base_stone_overworld"};
+    for (int i = 0; i < LEN(used); i++) tag(used[i]);
+    u64 s = jseed(1234);
+    perlin_init(&F.temp, nullptr, &s, 1, 1, 0), s = jseed(2345), perlin_init(&F.info, nullptr, &s, 1, 1, 0), s = jseed(3456);
+    for (int i = 0; i < 3; i++) perlin_init(F.frozen + i, nullptr, &s, (double[]){1, .5, .25}[i], (float[]){.142857149f, .2857143f, .5714286f}[i], 0);
+    int n = 0, no = 0, nt = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int b = 0; b < W.nbiome; b++) {
+            Arena a = nullptr;
+            J *l = jget(jar_json(&a, "data/minecraft/worldgen/biome/%s.json", W.biome[b].name), "features");
+            int step = 0, last = -1;
+            for (J *st = l ? l->kid : nullptr; st; st = st->next, step++)
+                for (J *e = st->kid; e; e = e->next) {
+                    N *p = placed(e);
+                    int f = 0, i = 0;
+                    while (f < nt && top[f] != p) f++;
+                    if (f == nt && ++nt == LEN(top)) die("too many world features");
+                    top[f] = p;
+                    ((u64 *)p->set)[b >> 6] |= 1ull << (b & 63);
+                    while (i < n && node[i] != (step << 16 | f)) i++;
+                    if (i == n && ++n == LEN(node)) die("too many world features");
+                    node[i] = step << 16 | f;
+                    if (!pass) continue;
+                    where[i][b >> 6] |= 1ull << (b & 63);
+                    if (last >= 0) links[last][i] = 1;
+                    last = i;
+                }
+            afree(&a);
+        }
+        if (!pass) qsort(node, n, sizeof *node, int_cmp);
+    }
+    for (int i = 0; i < n; i++) link_visit(i, n, seen, out, &no);
+    while (no--) {
+        int i = out[no], st = node[i] >> 16;
+        if (st >= LEN(F.step) || F.nstep[st] == LEN(*F.step)) die("too many world features");
+        F.step[st][F.nstep[st]].p = top[node[i] & 0xffff];
+        memcpy(F.step[st][F.nstep[st]++].in, where[i], sizeof *where);
+    }
+}
+
+static Decor *decorate(Chunk *const *nb) {
+    if (!dc) dc = xalloc(sizeof *dc);
+    const Chunk *mid = nb[4];
+    int x0 = mid->cx * 16, z0 = mid->cz * 16;
+    dc->cx = mid->cx, dc->cz = mid->cz, dc->ox = x0 - 16, dc->oz = z0 - 16;
+    memcpy(dc->nb, nb, sizeof dc->nb), memset(dc->dirty, 0, sizeof dc->dirty);
+    u64 in[2] = {};
+    for (int k = 0; k < 9; k++) {
+        const Chunk *c = nb[k];
+        int at0 = (k / 3) * 16 * DW + (k % 3) * 16;
+        for (int y = 0; y < HEIGHT; y++)
+            for (int z = 0; z < 16; z++) {
+                u16 *o = dc->b + y * DL + at0 + z * DW;
+                if (y < c->top) memcpy(o, c->b + (y << 8 | z << 4), 32);
+                else
+                    for (int x = 0; x < 16; x++) o[x] = S_AIR;
+            }
+        for (int i = 0; i < LEN(c->quart); i++) in[c->quart[i] >> 6] |= 1ull << (c->quart[i] & 63);
+        for (int i = 0; i < 256; i++) {
+            int col = at0 + (i >> 4) * DW + (i & 15);
+            for (int t = H_WORLD; t <= H_NOLEAF; t++) {
+                int y = c->height[i] + 1;
+                while (y > 0 && !counts(t, dc->b[(y - 1) * DL + col])) y--;
+                dc->h[t][col] = y + MINY;
+            }
+            dc->h[H_WORLD_WG][col] = dc->h[H_WORLD][col], dc->h[H_FLOOR_WG][col] = dc->h[H_FLOOR][col];
+        }
+    }
+    dc->r = rseed(W.seed);
+    u64 a = dlong() | 1, b = dlong() | 1, base = ((u64)(i64)x0 * a + (u64)(i64)z0 * b) ^ (u64)W.seed;
+    for (int st = 0; st < LEN(F.step); st++)
+        for (int i = 0; i < F.nstep[st]; i++) {
+            const N *f = F.step[st][i].p;
+            if (!((F.step[st][i].in[0] & in[0]) | (F.step[st][i].in[1] & in[1]))) continue;
+            dc->r = rseed(base + (u64)(i64)(i + 10000 * st)), dc->has = false;
+            run(f, f->kid, (P3){x0, MINY, z0}, f);
+        }
+    int n[10] = {}, all = 0;
+#define DIRTY for (int w = 0; w < LEN(dc->dirty); w++) for (u64 m = dc->dirty[w]; m; m &= m - 1)
+#define WHERE int c = w * 64 + __builtin_ctzll(m), x = c % DW, z = c / DW % DW, y = c / DL, k = z / 16 * 3 + x / 16; if (y < nb[k]->top ? nb[k]->b[y << 8 | (z & 15) << 4 | (x & 15)] == dc->b[c] : dc->b[c] == S_AIR) continue
+    DIRTY {
+        WHERE;
+        n[k + 1]++, all++;
+    }
+    Decor *d = xalloc(sizeof *d + all * sizeof *d->e);
+    atomic_init(&d->refs, 1);
+    for (int k = 0; k < 9; k++) d->from[k + 1] = n[k + 1] += n[k];
+    DIRTY {
+        WHERE;
+        d->e[n[k]++] = (Edit){y << 8 | (z & 15) << 4 | (x & 15), dc->b[c]};
+    }
+    return d;
+}
+
+static void decor_drop(Decor *d) {
+    if (d && atomic_fetch_sub(&d->refs, 1) == 1) free(d);
+}
+
+static int rank(int st) {
+    int f = blk[state_blk[st]].flags;
+    return f & F_AIR ? 3 : f & F_LEAF ? 2 : f & (F_REPL | F_NOCOL) && !(f & (F_WATER | F_LAVA)) ? 1 : 3;
+}
+
+static Chunk *assemble(const Chunk *raw, Decor *const *nb) {
+    static _Thread_local u64 hit[CELLS / 64];
+    static const u8 order[9] = {4, 1, 3, 5, 7, 0, 2, 6, 8};
+    Chunk *c = xalloc(sizeof *c + HEIGHT * 512ul);
+    memcpy(c, raw, sizeof *c + raw->top * 512ul);
+    for (int i = raw->top * 256; i < CELLS; i++) c->b[i] = S_AIR;
+    atomic_init(&c->refs, 1);
+    memset(hit, 0, sizeof hit);
+    for (int i = 0; i < 9; i++) {
+        const Decor *d = nb[order[i]];
+        int k = 8 - order[i];
+        for (const Edit *e = d->e + d->from[k]; e < d->e + d->from[k + 1]; e++) {
+            u64 bit = 1ull << (e->at & 63), *h = hit + (e->at >> 6);
+            if (*h & bit && rank(e->st) <= rank(c->b[e->at])) continue;
+            *h |= bit, c->b[e->at] = e->st;
+        }
+    }
+    c->top = 0;
+    for (int i = 0; i < 256; i++) {
+        int y = HEIGHT - 1;
+        while (y > 0 && c->b[y << 8 | i] == S_AIR) y--;
+        c->height[i] = y, c->top = MAX(c->top, y + 1);
+        for (int k = 1; k <= y; k++) {
+            u32 at = k << 8 | i;
+            int g = grows[state_blk[c->b[at]]];
+            if (((g && g <= G_CARPET && g != G_LILY) || g == G_SNOW) && blk[state_blk[c->b[at - 256]]].flags & (F_AIR | F_WATER | F_LAVA) && !state_is(c->b[at], "half", "upper")) c->b[at] = S_AIR;
+        }
+    }
+    return realloc(c, sizeof *c + c->top * 512ul) ?: c;
 }
 
 static u32 tints[LEN(W.biome)][4];
@@ -4510,15 +7049,17 @@ typedef struct {
     Job j;
     void *next;
     int cx, cz, ver;
-    Chunk *nb[9], *out;
+    Chunk *nb[9], *raw, *out;
+    Decor *de[9], *deco;
     Mesh *mesh;
 } Task;
 
 typedef struct {
     int cx, cz, ver, sent, block, ntrans, nsolid, top;
     u32 first;
-    bool live, gen, busy, edited;
-    Chunk *c;
+    bool live, gen, dress, busy, edited;
+    Chunk *raw, *c;
+    Decor *deco;
 } Slot;
 
 static struct {
@@ -4622,9 +7163,24 @@ static void finish(Task *t) {
     while (!atomic_compare_exchange_weak(&world.done, &h, t));
 }
 
-static void gen_run(Job *j) {
+static void raw_run(Job *j) {
     Task *t = (Task *)j;
-    if (!(t->out = chunk_load(t->cx, t->cz))) t->out = generate(t->cx, t->cz);
+    t->raw = generate(t->cx, t->cz);
+    finish(t);
+}
+
+static void decor_run(Job *j) {
+    Task *t = (Task *)j;
+    t->deco = decorate(t->nb);
+    for (int i = 0; i < 9; i++) chunk_drop(t->nb[i]);
+    finish(t);
+}
+
+static void final_run(Job *j) {
+    Task *t = (Task *)j;
+    if (!(t->out = chunk_load(t->cx, t->cz))) t->out = assemble(t->nb[4], t->de);
+    chunk_drop(t->nb[4]);
+    for (int i = 0; i < 9; i++) decor_drop(t->de[i]);
     finish(t);
 }
 
@@ -4644,7 +7200,7 @@ static void slot_free(Slot *s) {
     if (!s->live) return;
     chunk_save(s);
     slot_unmesh(s);
-    chunk_drop(s->c);
+    chunk_drop(s->c), chunk_drop(s->raw), decor_drop(s->deco);
     *s = (Slot){};
 }
 
@@ -4654,8 +7210,14 @@ static void world_drain(void) {
         atomic_fetch_sub(&world.flying, 1);
         Slot *s = slot(t->cx, t->cz);
         bool mine = s->live && s->cx == t->cx && s->cz == t->cz;
-        if (t->out) {
-            if (mine && !s->c) s->c = t->out, s->gen = false, s->ver++;
+        if (t->raw) {
+            if (mine && !s->raw) s->raw = t->raw, s->gen = false;
+            else chunk_drop(t->raw);
+        } else if (t->deco) {
+            if (mine && !s->deco) s->deco = t->deco, s->dress = false;
+            else decor_drop(t->deco);
+        } else if (t->out) {
+            if (mine && !s->c) s->c = t->out, s->busy = false, s->ver++, chunk_drop(s->raw), s->raw = nullptr;
             else chunk_drop(t->out);
         } else if (mine && world.nup < LEN(world.up)) s->busy = false, world.up[world.nup++] = t->mesh, t->mesh = nullptr;
         else if (mine) s->busy = false, s->sent = 0;
@@ -4664,31 +7226,70 @@ static void world_drain(void) {
     }
 }
 
+static Task *task(int cx, int cz, void (*run)(Job *)) {
+    Task *t = xalloc(sizeof *t);
+    t->j.run = run, t->cx = cx, t->cz = cz;
+    atomic_fetch_add(&world.flying, 1);
+    return t;
+}
+
+static Slot *claim(int cx, int cz) {
+    Slot *s = slot(cx, cz);
+    if (!s->live) *s = (Slot){.cx = cx, .cz = cz, .live = true};
+    return s;
+}
+
+static Chunk *want_raw(int cx, int cz) {
+    Slot *s = claim(cx, cz);
+    if (!s->raw && !s->gen) s->gen = true, submit(&task(cx, cz, raw_run)->j);
+    return s->raw;
+}
+
+static Decor *want_decor(int cx, int cz) {
+    Slot *s = claim(cx, cz);
+    if (s->deco || s->dress) return s->deco;
+    Chunk *nb[9];
+    bool all = true;
+    for (int k = 0; k < 9; k++) all &= (nb[k] = want_raw(cx + k % 3 - 1, cz + k / 3 - 1)) != nullptr;
+    if (!all) return nullptr;
+    Task *t = task(cx, cz, decor_run);
+    for (int k = 0; k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
+    s->dress = true;
+    submit(&t->j);
+    return nullptr;
+}
+
+static void want_chunk(Slot *s) {
+    Decor *de[9];
+    bool all = true;
+    for (int k = 0; k < 9; k++) all &= (de[k] = want_decor(s->cx + k % 3 - 1, s->cz + k / 3 - 1)) != nullptr;
+    if (!want_raw(s->cx, s->cz) || !all) return;
+    Task *t = task(s->cx, s->cz, final_run);
+    for (int k = 0; k < 9; k++) atomic_fetch_add(&de[k]->refs, 1), t->de[k] = de[k];
+    atomic_fetch_add(&s->raw->refs, 1), t->nb[4] = s->raw;
+    s->busy = true;
+    submit(&t->j);
+}
+
 static void world_stream(int px, int pz) {
     int cx = px >> 4, cz = pz >> 4, r = world.rd, limit = pool.n * 3;
     for (int i = 0; i < GRID * GRID; i++) {
         Slot *s = world.s + i;
-        if (s->live && MAX(abs(s->cx - cx), abs(s->cz - cz)) > r + 2) slot_free(s);
+        if (s->live && MAX(abs(s->cx - cx), abs(s->cz - cz)) > r + 4) slot_free(s);
     }
     for (int i = 0; i < world.nring && atomic_load(&world.flying) < limit; i++) {
         int x = cx + world.ring[i][0], z = cz + world.ring[i][1];
-        Slot *s = slot(x, z);
-        if (!s->live) {
-            *s = (Slot){.cx = x, .cz = z, .live = true, .gen = true};
-            Task *t = xalloc(sizeof *t);
-            t->j.run = gen_run, t->cx = x, t->cz = z;
-            atomic_fetch_add(&world.flying, 1);
-            submit(&t->j);
-        } else if (s->c && !s->busy && s->sent != s->ver && MAX(abs(x - cx), abs(z - cz)) <= r) {
+        Slot *s = claim(x, z);
+        if (s->busy) continue;
+        if (!s->c) want_chunk(s);
+        else if (s->sent != s->ver && MAX(abs(x - cx), abs(z - cz)) <= r) {
             Chunk *nb[9];
             bool all = true;
             for (int k = 0; k < 9; k++) all &= (nb[k] = chunk_at(x + k % 3 - 1, z + k / 3 - 1)) != nullptr;
             if (!all) continue;
-            Task *t = xalloc(sizeof *t);
-            t->j.run = mesh_run, t->cx = x, t->cz = z;
+            Task *t = task(x, z, mesh_run);
             for (int k = 0; k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
             s->busy = true, s->sent = s->ver;
-            atomic_fetch_add(&world.flying, 1);
             submit(&t->j);
         }
     }
@@ -4765,6 +7366,7 @@ static void world_close(void) {
 static void world_open(i64 seed) {
     if (world.open) world_close();
     world_init(seed);
+    features_init();
     tints_init();
     snprintf(world.dir, sizeof world.dir, "%s/saves/%lld", home, (long long)seed);
     char *p = fmt("%s/x", world.dir);
@@ -5686,6 +8288,25 @@ static void make_one(int i, void *u) {
     }
 }
 
+static Decor *decked[49];
+
+static u64 decor_sum(const Decor *d) {
+    u64 h = 14695981039346656037ull;
+    for (int i = 0; i < d->from[9]; i++) h = (h ^ (d->e[i].at * 65536ull + d->e[i].st)) * 1099511628211ull;
+    return h;
+}
+
+static void dress_one(int i, void *u) {
+    Chunk *nb[9];
+    for (int k = 0; k < 9; k++) nb[k] = made[(i / 7 + k / 3) * 9 + i % 7 + k % 3];
+    Decor *d = decorate(nb);
+    if (u) decked[i] = d;
+    else {
+        sums[i] = decor_sum(d);
+        decor_drop(d);
+    }
+}
+
 static void tests(void) {
     Arena a = nullptr;
     char js1[] = "{\"a\":[1,-2.5e1,true,null],\"b\":{\"c\":\"x\\u00e9\\n\"}}", bad[] = "{\"a\":[1,", deep[] = "[\"\\u12\"]";
@@ -5705,7 +8326,7 @@ static void tests(void) {
     int empty = 0;
     for (int i = 0; i < nstates; i++) empty += !state_get(i)->n && !strstr(blk[state_blk[i]].name, "wall");
     CHECK(!empty, "every state has a model");
-    world_init(0), tints_init();
+    world_init(0), features_init(), tints_init();
     parallel(81, make_one, made);
     parallel(81, make_one, nullptr);
     int same = 0;
@@ -5721,6 +8342,28 @@ static void tests(void) {
     Mesh *m = mesh_build(nb), *m2 = mesh_build(nb);
     CHECK(m->nsolid > 1000 && m->nsolid == m2->nsolid && !memcmp(m->v, m2->v, (m->nsolid + m->ntrans) * sizeof(Vtx)), "meshing is repeatable (%d quads)", (m->nsolid + m->ntrans) / 4);
     free(m->v), free(m), free(m2->v), free(m2);
+    parallel(49, dress_one, decked);
+    parallel(49, dress_one, nullptr);
+    same = 0;
+    for (int i = 0; i < 49; i++) same += decor_sum(decked[i]) == sums[i];
+    CHECK(same == 49, "decoration is identical across threads");
+    int seen[6] = {}, lost = 0;
+    static const char *const what[] = {"coal_ore", "iron_ore", "deepslate_diamond_ore", "deepslate_redstone_ore", "copper_ore", "leaves"};
+    for (int i = 0; i < 25; i++) {
+        Decor *de[9];
+        int x = i % 5 + 2, z = i / 5 + 2;
+        for (int k = 0; k < 9; k++) de[k] = decked[(z + k / 3 - 2) * 7 + x + k % 3 - 2];
+        Chunk *c = assemble(made[z * 9 + x], de);
+        for (int k = 0; k < c->top * 256; k++) {
+            const Blk *b = blk + state_blk[c->b[k]];
+            for (int w = 0; w < 6; w++) seen[w] += w < 5 ? !strcmp(b->name, what[w]) : !!strstr(b->name, what[w]);
+            lost += b->flags & F_LEAF && state_is(c->b[k], "distance", "7") && state_is(c->b[k], "persistent", "false");
+        }
+        chunk_drop(c);
+    }
+    CHECK(seen[0] && seen[1] && seen[2] && seen[3] && seen[4] && seen[5], "chunks have ores and trees (coal %d, iron %d, diamond %d, redstone %d, copper %d, leaves %d with %d detached; %d vanilla features missing)", seen[0], seen[1],
+          seen[2], seen[3], seen[4], seen[5], lost, F.missing);
+    for (int i = 0; i < 49; i++) decor_drop(decked[i]);
     for (int i = 0; i < 81; i++) chunk_drop(made[i]);
     int b1, b2;
     u32 p1, p2, p3;
