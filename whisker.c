@@ -11,6 +11,7 @@
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <gtk/gtk.h>
 #include <libdeflate.h>
 #include <libsecret/secret.h>
 #include <math.h>
@@ -475,6 +476,8 @@ static void dl_free(Dl *d, int n) {
     for (int i = 0; i < n; i++) free(d[i].path), free(d[i].url);
 }
 
+enum { DL_IDLE, DL_BUSY, DL_READY };
+
 static const char *fetch_core(void) {
     char *vp = fmt("%s/versions/" VERSION ".json", home);
     Arena a = nullptr;
@@ -526,16 +529,6 @@ static bool fetch_objects(void) {
     free(s);
     free(p);
     return ok;
-}
-
-enum { DL_CORE, DL_READY, DL_FAILED };
-
-static void *fetch_main(void *arg) {
-    const char *e = fetch_core();
-    dl.err = e;
-    dl.state = e ? DL_FAILED : DL_READY;
-    if (!e && !fetch_objects()) dl.err = "Some sound and language files are missing";
-    return arg;
 }
 
 typedef struct {
@@ -639,6 +632,7 @@ static struct {
     atomic_bool cancel;
     char name[32], uuid[40], msg[256];
     char *token;
+    double until;
 } auth;
 
 static const SecretSchema schema = {"dev.whisker.token", SECRET_SCHEMA_NONE, {{"account", SECRET_SCHEMA_ATTRIBUTE_STRING}, {}}, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -701,7 +695,7 @@ static const char PAGE[] =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
     "<!doctype html><title>Whisker</title><body style='background:#1e1e2e;color:#cdd6f4;font:20px system-ui;"
     "display:grid;place-content:center;height:90vh;text-align:center'><h1 style='color:#cba6f7'>Whisker</h1>"
-    "<p>You can close this tab and return to the game.";
+    "<p>You can close this tab and return to Whisker.";
 
 static const char *browser_login(char **refresh, char **access_) {
     static char err[200];
@@ -799,7 +793,9 @@ static const char *minecraft_login(const char *ms) {
             wipe(&b);
         }
     }
-    const char *mc = e ? nullptr : js(json(&a, m.p), "access_token");
+    J *g = e ? nullptr : json(&a, m.p);
+    const char *mc = js(g, "access_token");
+    double until = now() + jnum(g, "expires_in", 0) - 600;
     if (!e && !mc) e = m.code == 403 ? "This client ID is not approved for Minecraft sign-in yet" : "Minecraft Services refused the sign-in";
     if (!e) {
         o = http("https://api.minecraftservices.com/entitlements/mcstore", nullptr, nullptr, mc);
@@ -818,7 +814,9 @@ static const char *minecraft_login(const char *ms) {
         else {
             snprintf(auth.name, sizeof auth.name, "%s", js(j, "name"));
             snprintf(auth.uuid, sizeof auth.uuid, "%s", js(j, "id"));
+            wipe(&auth.token);
             auth.token = fmt("%s", mc);
+            auth.until = until;
         }
     }
     for (Block *q = a; q; q = q->next) OPENSSL_cleanse(q->d, q->cap);
@@ -880,6 +878,189 @@ static void auth_start(bool interactive) {
     auth.state = AUTH_BUSY;
     if (pthread_create(&t, nullptr, auth_main, interactive ? &auth : nullptr)) die("cannot start sign-in");
     pthread_detach(t);
+}
+
+static void auth_forget(void) {
+    secret_password_clear(&schema, nullptr, nullptr, nullptr, "account", "default", nullptr);
+    wipe(&auth.token);
+    *auth.name = *auth.uuid = 0;
+    auth.state = AUTH_OUT;
+}
+
+static void *fetch_main(void *arg) {
+    if (now() > auth.until) {
+        auth.state = AUTH_BUSY;
+        auth_main(nullptr);
+    }
+    const char *e = auth.state == AUTH_IN ? fetch_core() : "Your sign-in expired, sign in again";
+    if (!e && !fetch_objects()) e = "Some files could not be downloaded, press Play to continue";
+    dl.err = e;
+    dl.state = e ? DL_IDLE : DL_READY;
+    return arg;
+}
+
+static struct {
+    GtkWidget *win, *face, *name, *note, *sign, *play, *bar;
+    GPid game;
+} hub;
+
+static const char CSS[] =
+    "window, headerbar { background: #1e1e2e; color: #cdd6f4; box-shadow: none; border: none; }"
+    "headerbar button { color: #a6adc8; background: none; } headerbar button:hover { color: #cdd6f4; }"
+    ".logo { font-size: 58px; font-weight: 800; color: #cba6f7; } .sub { font-size: 16px; color: #a6adc8; }"
+    ".dock { background: #181825; padding: 18px 22px; } .name { font-size: 17px; font-weight: 700; } .note { color: #a6adc8; } .bad { color: #f38ba8; }"
+    ".face { background: #45475a; color: #f5c2e7; border-radius: 10px; min-width: 46px; min-height: 46px; font-size: 22px; font-weight: 800; }"
+    "button.sign { background: #313244; color: #cdd6f4; border: none; border-radius: 10px; padding: 10px 18px; font-weight: 600; box-shadow: none; text-shadow: none; }"
+    "button.sign:hover { background: #45475a; }"
+    "button.play { background: #a6e3a1; color: #11111b; border: none; border-radius: 10px; padding: 12px 56px; font-size: 20px; font-weight: 800; box-shadow: none; text-shadow: none; }"
+    "button.play:hover { background: #94e2d5; } button.play:disabled { background: #313244; color: #6c7086; } button:focus-visible { outline: 2px solid #b4befe; }"
+    "progressbar trough { min-height: 6px; border-radius: 0; background: #313244; border: none; } progressbar progress { margin: 0; min-width: 2px; min-height: 6px; border-radius: 0; background: #cba6f7; border: none; }";
+
+static void hub_scene(GtkDrawingArea *a, cairo_t *c, int w, int h, gpointer u) {
+    (void)a, (void)u;
+    static const u32 col[] = {0x313244, 0x292a3c, 0x181825};
+    cairo_set_source_rgb(c, .976, .886, .686);
+    cairo_rectangle(c, w * .8, h * .16, 44, 44), cairo_fill(c);
+    for (int i = 0; i < 3; i++) {
+        gdk_cairo_set_source_rgba(c, &(GdkRGBA){(col[i] >> 16) / 255.f, (col[i] >> 8 & 255) / 255.f, (col[i] & 255) / 255.f, 1});
+        for (int x = 0; x < w; x += 22) {
+            double t = x / 22 * .23 + i * 2.1, y = h * (.62 + i * .13) + round((sin(t) + sin(t * 2.3 + i) * .6) * 2) * 11;
+            cairo_rectangle(c, x, y, 22, h - y);
+        }
+        cairo_fill(c);
+    }
+}
+
+static void game_done(GPid pid, int status, gpointer u) {
+    (void)u;
+    g_spawn_close_pid(pid);
+    hub.game = 0;
+    if (status) dl.err = "Whisker stopped unexpectedly, run it from a terminal to see why";
+    gtk_window_present(GTK_WINDOW(hub.win));
+}
+
+static void game_launch(void) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC)) {
+        dl.err = "Cannot start the game";
+        return;
+    }
+    char *s = fmt("%s\n%s\n%s\n", auth.name, auth.uuid, auth.token);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, p[0], 3);
+    if (write(p[1], s, strlen(s)) != (ssize_t)strlen(s) || posix_spawn(&hub.game, "/proc/self/exe", &fa, nullptr, (char *[]){"whisker", "--play", nullptr}, environ)) hub.game = 0, dl.err = "Cannot start the game";
+    else g_child_watch_add(hub.game, game_done, nullptr), gtk_widget_set_visible(hub.win, false);
+    posix_spawn_file_actions_destroy(&fa);
+    close(p[0]), close(p[1]);
+    wipe(&s);
+}
+
+static void on_play(void) {
+    pthread_t t;
+    if (auth.state != AUTH_IN || dl.state == DL_BUSY || hub.game) return;
+    dl.done = dl.total = dl.files = 0;
+    dl.err = nullptr;
+    dl.state = DL_BUSY;
+    if (pthread_create(&t, nullptr, fetch_main, nullptr)) die("cannot start downloads");
+    pthread_detach(t);
+}
+
+static void on_sign(void) {
+    int s = auth.state;
+    if (s == AUTH_BUSY) auth.cancel = true;
+    else if (s == AUTH_IN) auth_forget();
+    else auth_start(true);
+}
+
+static gboolean hub_tick(gpointer u) {
+    int a = auth.state;
+    if (dl.state == DL_READY) {
+        dl.state = DL_IDLE;
+        game_launch();
+    }
+    bool in = a == AUTH_IN, busy = dl.state == DL_BUSY;
+    const char *e = dl.err;
+    char first[2] = {in ? *auth.name : '?'}, *t;
+    i64 done = dl.done, total = dl.total;
+    if (busy && dl.files) t = fmt("Downloading Minecraft " VERSION ": %lld of %lld MB", (long long)(MIN(done, total) >> 20), (long long)((total >> 20) + 1));
+    else if (busy) t = fmt("Checking game files");
+    else if (a == AUTH_ERR) t = fmt("%s", auth.msg);
+    else if (e) t = fmt("%s", e);
+    else t = fmt("%s", in ? "Ready to play" : a == AUTH_BUSY ? "Waiting for Microsoft, finish signing in in your browser" : "Sign in with the Microsoft account that owns Minecraft");
+    gtk_label_set_text(GTK_LABEL(hub.face), first);
+    gtk_label_set_text(GTK_LABEL(hub.name), in ? auth.name : "Not signed in");
+    gtk_label_set_text(GTK_LABEL(hub.note), t);
+    free(t);
+    (a == AUTH_ERR || (e && !busy) ? gtk_widget_add_css_class : gtk_widget_remove_css_class)(hub.note, "bad");
+    gtk_button_set_label(GTK_BUTTON(hub.sign), in ? "Sign out" : a == AUTH_BUSY ? "Cancel" : "Sign in with Microsoft");
+    gtk_widget_set_sensitive(hub.sign, !busy);
+    gtk_widget_set_sensitive(hub.play, in && !busy && !hub.game);
+    gtk_widget_set_opacity(hub.bar, busy);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(hub.bar), total ? MIN((double)done / total, 1) : 0);
+    return u == nullptr;
+}
+
+static GtkWidget *hub_label(const char *css, const char *text) {
+    GtkWidget *l = gtk_label_new(text);
+    gtk_widget_add_css_class(l, css);
+    return l;
+}
+
+static void hub_open(GtkApplication *app) {
+    if (hub.win) {
+        if (!hub.game) gtk_window_present(GTK_WINDOW(hub.win));
+        return;
+    }
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(css, CSS);
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_USER);
+    hub.win = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(hub.win), "Whisker"), gtk_window_set_default_size(GTK_WINDOW(hub.win), 900, 560);
+    GtkWidget *bar = gtk_header_bar_new(), *all = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *hero = gtk_overlay_new(), *art = gtk_drawing_area_new(), *title = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *dock = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14), *who = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), gtk_label_new("")), gtk_window_set_titlebar(GTK_WINDOW(hub.win), bar);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(art), hub_scene, nullptr, nullptr);
+    gtk_widget_set_vexpand(hero, true), gtk_overlay_set_child(GTK_OVERLAY(hero), art), gtk_overlay_add_overlay(GTK_OVERLAY(hero), title);
+    gtk_widget_set_halign(title, GTK_ALIGN_CENTER), gtk_widget_set_valign(title, GTK_ALIGN_CENTER), gtk_widget_set_margin_bottom(title, 110);
+    gtk_box_append(GTK_BOX(title), hub_label("logo", "Whisker")), gtk_box_append(GTK_BOX(title), hub_label("sub", "Minecraft: Java Edition " VERSION));
+    gtk_widget_add_css_class(dock, "dock"), gtk_widget_set_hexpand(who, true), gtk_widget_set_valign(who, GTK_ALIGN_CENTER);
+    hub.face = hub_label("face", ""), hub.name = hub_label("name", ""), hub.note = hub_label("note", ""), hub.bar = gtk_progress_bar_new();
+    gtk_label_set_xalign(GTK_LABEL(hub.name), 0), gtk_label_set_xalign(GTK_LABEL(hub.note), 0), gtk_label_set_ellipsize(GTK_LABEL(hub.note), PANGO_ELLIPSIZE_END);
+    hub.sign = gtk_button_new(), gtk_widget_add_css_class(hub.sign, "sign"), gtk_widget_set_valign(hub.sign, GTK_ALIGN_CENTER);
+    hub.play = gtk_button_new_with_label("Play"), gtk_widget_add_css_class(hub.play, "play");
+    g_signal_connect(hub.sign, "clicked", on_sign, nullptr), g_signal_connect(hub.play, "clicked", on_play, nullptr);
+    gtk_box_append(GTK_BOX(who), hub.name), gtk_box_append(GTK_BOX(who), hub.note);
+    gtk_box_append(GTK_BOX(dock), hub.face), gtk_box_append(GTK_BOX(dock), who), gtk_box_append(GTK_BOX(dock), hub.sign), gtk_box_append(GTK_BOX(dock), hub.play);
+    gtk_box_append(GTK_BOX(all), hero), gtk_box_append(GTK_BOX(all), hub.bar), gtk_box_append(GTK_BOX(all), dock);
+    gtk_window_set_child(GTK_WINDOW(hub.win), all);
+    auth_start(false);
+    hub_tick(nullptr);
+    g_timeout_add(50, hub_tick, nullptr);
+    gtk_window_present(GTK_WINDOW(hub.win));
+}
+
+static int launcher(void) {
+    GtkApplication *app = gtk_application_new("dev.whisker.Launcher", G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(hub_open), nullptr);
+    return g_application_run(G_APPLICATION(app), 0, nullptr);
+}
+
+static const char *session(void) {
+    static char b[8192];
+    size_t n = 0;
+    for (ssize_t r; n < sizeof b - 1 && (r = read(3, b + n, sizeof b - 1 - n)) > 0;) n += r;
+    close(3);
+    char *save, *name = strtok_r(b, "\n", &save), *id = strtok_r(nullptr, "\n", &save), *token = strtok_r(nullptr, "\n", &save);
+    if (!token) return "sign in with the launcher first: run whisker and press Play";
+    Resp r = http("https://api.minecraftservices.com/minecraft/profile", nullptr, nullptr, token);
+    Arena a = nullptr;
+    const char *got = r.code == 200 ? js(json(&a, r.p), "id") : nullptr, *e = got && !strcmp(got, id) ? nullptr : "Minecraft Services did not confirm your sign-in";
+    if (!e) snprintf(auth.name, sizeof auth.name, "%s", name), snprintf(auth.uuid, sizeof auth.uuid, "%s", id), auth.token = fmt("%s", token), auth.state = AUTH_IN;
+    afree(&a);
+    free(r.p);
+    OPENSSL_cleanse(b, sizeof b);
+    return e;
 }
 
 static const char PROPSETS[] =
@@ -5145,30 +5326,9 @@ static int title_screen(char *seed) {
     rect(x, y, bw, bh, SURF1, 255), rect(x + s, y + s, bw - 2 * s, bh - 2 * s, CRUST, 255);
     text(x + 6 * s, y + 6 * s, s, *seed ? TEXT : OVERLAY, *seed ? seed : "Seed (empty for random)");
     if (*seed && fmod(now(), 1) < .5) rect(x + (6 + text_width(seed)) * s, y + 5 * s, s, 9 * s, MAUVE, 255);
-#ifdef WHISKER_DEV
-    bool may = true;
-#else
-    bool may = auth.state == AUTH_IN;
-#endif
-    if (button(x, y + 24 * s, bw, bh, "Singleplayer", may) || (may && hit[GLFW_KEY_ENTER])) go = GAME;
-    button(x, y + 48 * s, bw, bh, "Multiplayer (not built yet)", false);
-    int st = auth.state;
-    const char *l = st == AUTH_BUSY ? "Waiting for your browser, click to cancel" : st == AUTH_IN ? "Signed in" : "Sign in with Microsoft";
-    if (button(x, y + 72 * s, bw, bh, l, st != AUTH_IN)) {
-        if (st == AUTH_BUSY) auth.cancel = true;
-        else auth_start(true);
-    }
+    if (button(x, y + 24 * s, bw, bh, "Singleplayer", true) || hit[GLFW_KEY_ENTER]) go = GAME;
     if (button(x, y + 96 * s, bw / 2 - 2 * s, bh, "Options", true)) go = OPTIONS;
     if (button(x + bw / 2 + 2 * s, y + 96 * s, bw / 2 - 2 * s, bh, "Quit", true)) glfwSetWindowShouldClose(win, true);
-    if (st == AUTH_IN) center(y + 124 * s, s, GREEN, auth.name);
-    else if (st == AUTH_ERR) center(y + 124 * s, s, RED, auth.msg);
-    if (dl.err) text(4 * s, ui.h - 13 * s, s, RED, dl.err);
-    else if (dl.files) {
-        char *p = fmt("Downloading game files %d%%", (int)MIN(dl.done * 100 / MAX(dl.total, 1), 100));
-        rect(0, ui.h - 2 * s, ui.w * MIN((float)dl.done / MAX(dl.total, 1), 1), 2 * s, GREEN, 255);
-        text(4 * s, ui.h - 13 * s, s, SUBTEXT, p);
-        free(p);
-    }
     return go;
 }
 
@@ -5243,7 +5403,7 @@ static i64 parse_seed(const char *s) {
 }
 
 static void assets_load(void) {
-    if (!jar_open()) die("cannot read the client archive in %s", home);
+    if (!jar_open()) die("no game files in %s yet: run whisker, sign in and press Play", home);
     blocks_init();
     free(texels);
     textures_init();
@@ -5258,38 +5418,6 @@ static void ui_size(Frame *f) {
     ui.w = f->w, ui.h = f->h;
     ui.s = MAX(MIN(f->w / 320, f->h / 240), 1);
     if (opt[O_SCALE]) ui.s = MIN((u32)ui.s, opt[O_SCALE]);
-}
-
-static bool loading(void) {
-    pthread_t th;
-    if (pthread_create(&th, nullptr, fetch_main, nullptr)) die("cannot start downloads");
-    pthread_detach(th);
-    double t0 = now();
-    while (dl.state == DL_CORE) {
-        if (!gpu && now() - t0 < .7) {
-            usleep(5000);
-            continue;
-        }
-        if (!gpu) {
-            ntex = 2, texels = xalloc(2 * sizeof *texels);
-            memset(texels[1], 255, sizeof *texels);
-            if (!gpu_start(opt[O_API], true, false)) die("neither Vulkan 1.3 nor OpenGL 4.6 is available");
-        }
-        Frame f = {};
-        glfwPollEvents();
-        if (glfwWindowShouldClose(win)) return false;
-        ui_size(&f);
-        if (!f.w || !f.h) continue;
-        float w = f.w * .5f, k = dl.total ? (float)dl.done / dl.total : 0;
-        rect(0, 0, f.w, f.h, BASE, 255), rect(f.w / 4.f, f.h / 2.f - 4, w, 8, SURF0, 255), rect(f.w / 4.f, f.h / 2.f - 4, w * k, 8, MAUVE, 255);
-        char *t = fmt("Whisker: downloading Minecraft " VERSION " (%d%%)", (int)(k * 100));
-        glfwSetWindowTitle(win, t);
-        free(t);
-        present(&f, 0);
-        if (!opt[O_VSYNC]) usleep(8000);
-    }
-    if (dl.state == DL_FAILED) die("%s", dl.err);
-    return true;
 }
 
 static void play(void) {
@@ -5572,40 +5700,36 @@ int main(int argc, char **argv) {
     if (base) snprintf(home, sizeof home, "%s", base);
     else if (data && *data == '/') snprintf(home, sizeof home, "%s/whisker", data);
     else snprintf(home, sizeof home, "%s/.local/share/whisker", user ? user : ".");
-    bool test = !strcmp(mode, "--test"), draw = !strcmp(mode, "--shot"), perf = !strcmp(mode, "--bench"), fetch = !strcmp(mode, "--fetch");
-    if (*mode && !test && !draw && !perf && !fetch) {
-        puts("usage: whisker [--fetch | --test | --bench [distance] | --shot out.png opengl|vulkan [seed x y z yaw pitch time distance]]");
+    bool test = !strcmp(mode, "--test"), draw = !strcmp(mode, "--shot"), perf = !strcmp(mode, "--bench"), game = !strcmp(mode, "--play");
+    if (*mode && !test && !draw && !perf && !game) {
+        puts("usage: whisker [--test | --bench [distance] | --shot out.png opengl|vulkan [seed x y z yaw pitch time distance]]");
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    options_load();
     pool.exit = thread_free;
     pool_start();
-    if (*mode) {
-        const char *e = fetch_core();
-        if (e) die("%s", e);
-        if (fetch) {
-            if (!fetch_objects()) die("some files could not be downloaded");
-            puts("all files are present and verified");
-        } else assets_load();
-    }
+    if (!*mode) _exit(launcher());
+    options_load();
+#ifndef WHISKER_DEV
+    const char *e = game ? session() : nullptr;
+    if (e) die("%s", e);
+#endif
+    assets_load();
     if (test) tests();
-    if (!test && !fetch && !glfwInit()) die("cannot open a display");
+    else if (!glfwInit()) die("cannot open a display");
     if (draw) {
         double at[3] = {argc > 5 ? atof(argv[5]) : 8.5, argc > 6 ? atof(argv[6]) : NAN, argc > 7 ? atof(argv[7]) : 8.5};
         if (argc < 4) die("--shot needs a file and a graphics API");
         shot(argv[2], !strcmp(argv[3], "vulkan") ? 2 : 1, argc > 4 ? atoll(argv[4]) : 0, at, argc > 8 ? atof(argv[8]) : 0, argc > 9 ? atof(argv[9]) : 15, argc > 10 ? atoll(argv[10]) : 6000, argc > 11 ? atoi(argv[11]) : 12);
     }
     if (perf) for (int i = 1; i < 3; i++) bench(i, argc > 2 ? atoi(argv[2]) : 12);
-    if (!*mode && loading()) {
-        assets_load();
+    if (game) {
         if (!gpu_start(opt[O_API], true, false)) die("neither Vulkan 1.3 nor OpenGL 4.6 is available");
-        auth_start(false);
         play();
         gpu_stop();
     }
-    if (!test && !fetch) glfwTerminate();
+    if (!test) glfwTerminate();
     pool_stop();
     return failed != 0;
 }

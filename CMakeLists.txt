@@ -8,11 +8,11 @@ set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_EXTENSIONS ON)
 set(WHISKER_CLIENT_ID "" CACHE STRING "Microsoft application ID used for sign-in")
-option(WHISKER_DEV "Allow singleplayer without sign-in, for development only" OFF)
+option(WHISKER_DEV "Let --play start without a session, using files that are already there" OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET glfw3 libcurl openssl libdeflate libpng libsecret-1 opengl)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET glfw3 gtk4 libcurl openssl libdeflate libpng libsecret-1 opengl)
 pkg_check_modules(VK IMPORTED_TARGET vulkan shaderc)
 find_path(VK_HEADERS vulkan/vulkan.h)
 
