@@ -1,0 +1,5611 @@
+#define _GNU_SOURCE
+#define GL_GLEXT_PROTOTYPES
+#include <GL/glcorearb.h>
+#define GLFW_INCLUDE_NONE
+#ifdef WHISKER_VULKAN
+#include <vulkan/vulkan.h>
+#include <shaderc/shaderc.h>
+#endif
+#include <GLFW/glfw3.h>
+#include <arpa/inet.h>
+#include <curl/curl.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libdeflate.h>
+#include <libsecret/secret.h>
+#include <math.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <png.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define VERSION "26.4.1"
+#define MANIFEST "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+#define LEN(a) (int)(sizeof(a) / sizeof *(a))
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t i64;
+
+extern char **environ;
+static char home[512];
+
+static _Noreturn void die(const char *f, ...) {
+    va_list a;
+    va_start(a, f);
+    fputs("whisker: ", stderr);
+    vfprintf(stderr, f, a);
+    fputc('\n', stderr);
+    va_end(a);
+    exit(1);
+}
+
+static void *xalloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+
+static char *fmt(const char *f, ...) {
+    char *s;
+    va_list a;
+    va_start(a, f);
+    if (vasprintf(&s, f, a) < 0) die("out of memory");
+    va_end(a);
+    return s;
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+typedef struct Job {
+    struct Job *next;
+    void (*run)(struct Job *);
+} Job;
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th[64];
+    Job *head, *tail;
+    int n;
+    bool stop;
+    void (*exit)(void);
+} pool = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static void *worker(void *arg) {
+    for (;;) {
+        pthread_mutex_lock(&pool.mu);
+        while (!pool.head && !pool.stop) pthread_cond_wait(&pool.cv, &pool.mu);
+        Job *j = pool.head;
+        if (j && !(pool.head = j->next)) pool.tail = nullptr;
+        pthread_mutex_unlock(&pool.mu);
+        if (!j) {
+            if (pool.exit) pool.exit();
+            return arg;
+        }
+        j->run(j);
+    }
+}
+
+static void submit(Job *j) {
+    j->next = nullptr;
+    pthread_mutex_lock(&pool.mu);
+    if (pool.tail) pool.tail->next = j;
+    else pool.head = j;
+    pool.tail = j;
+    pthread_cond_signal(&pool.cv);
+    pthread_mutex_unlock(&pool.mu);
+}
+
+static void pool_start(void) {
+    pool.n = CLAMP((int)sysconf(_SC_NPROCESSORS_ONLN) - 1, 1, LEN(pool.th));
+    for (int i = 0; i < pool.n; i++)
+        if (pthread_create(&pool.th[i], nullptr, worker, nullptr)) die("cannot start worker threads");
+}
+
+static void pool_stop(void) {
+    pthread_mutex_lock(&pool.mu);
+    pool.stop = true;
+    pthread_cond_broadcast(&pool.cv);
+    pthread_mutex_unlock(&pool.mu);
+    for (int i = 0; i < pool.n; i++) pthread_join(pool.th[i], nullptr);
+    if (pool.exit) pool.exit();
+}
+
+typedef struct {
+    void (*fn)(int, void *);
+    void *ctx;
+    int n;
+    atomic_int next, live;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} Par;
+
+typedef struct {
+    Job j;
+    Par *p;
+} ParJob;
+
+static void par_run(Job *j) {
+    Par *p = ((ParJob *)j)->p;
+    for (int i; (i = atomic_fetch_add(&p->next, 1)) < p->n;) p->fn(i, p->ctx);
+    pthread_mutex_lock(&p->mu);
+    if (!--p->live) pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void parallel(int n, void (*fn)(int, void *), void *ctx) {
+    ParJob j[LEN(pool.th) + 1];
+    int k = MIN(pool.n + 1, MAX(n, 1));
+    Par p = {.fn = fn, .ctx = ctx, .n = n, .live = k, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    for (int i = 0; i < k; i++) {
+        j[i] = (ParJob){{.run = par_run}, &p};
+        if (i) submit(&j[i].j);
+    }
+    par_run(&j[0].j);
+    pthread_mutex_lock(&p.mu);
+    while (p.live) pthread_cond_wait(&p.cv, &p.mu);
+    pthread_mutex_unlock(&p.mu);
+}
+
+typedef struct Block {
+    struct Block *next;
+    size_t n, cap;
+    _Alignas(16) char d[];
+} Block;
+typedef Block *Arena;
+
+static void *anew(Arena *a, size_t n) {
+    n = (n + 15) & ~15ul;
+    if (!*a || (*a)->n < n) {
+        size_t c = MAX(n, 65536);
+        Block *b = xalloc(sizeof *b + c);
+        b->n = b->cap = c;
+        b->next = *a;
+        *a = b;
+    }
+    return (*a)->d + ((*a)->n -= n);
+}
+
+static void afree(Arena *a) {
+    for (Block *b; (b = *a);) *a = b->next, free(b);
+}
+
+typedef struct J {
+    struct J *next, *kid;
+    char *k, *s;
+    double n;
+    char t;
+} J;
+
+static char *jstr(char **pp) {
+    char *p = *pp, *o = p, *s = p;
+    for (; *p && *p != '"'; p++) {
+        if (*p != '\\') {
+            *o++ = *p;
+            continue;
+        }
+        if (!*++p) return nullptr;
+        const char *e = strchr("n\nt\tr\rb\bf\f", *p);
+        if (*p == 'u') {
+            unsigned c;
+            if (sscanf(p + 1, "%4x", &c) != 1 || !p[1] || !p[2] || !p[3] || !p[4]) return nullptr;
+            p += 4;
+            if (c < 0x80) *o++ = c;
+            else if (c < 0x800) *o++ = 0xc0 | c >> 6, *o++ = 0x80 | (c & 63);
+            else *o++ = 0xe0 | c >> 12, *o++ = 0x80 | (c >> 6 & 63), *o++ = 0x80 | (c & 63);
+        } else *o++ = e && *p > 32 ? e[1] : *p;
+    }
+    if (!*p) return nullptr;
+    *pp = p + 1;
+    *o = 0;
+    return s;
+}
+
+static J *jval(Arena *a, char **pp, int depth) {
+    char *p = *pp + strspn(*pp, " \t\r\n");
+    if (depth > 256) return nullptr;
+    J *j = anew(a, sizeof *j);
+    *j = (J){};
+    if (*p == '{' || *p == '[') {
+        char end = *p == '{' ? '}' : ']';
+        j->t = *p++;
+        for (J **q = &j->kid;; q = &(*q)->next) {
+            p += strspn(p, " \t\r\n,");
+            if (*p == end) break;
+            char *k = nullptr;
+            if (end == '}') {
+                if (*p++ != '"' || !(k = jstr(&p))) return nullptr;
+                p += strspn(p, " \t\r\n");
+                if (*p++ != ':') return nullptr;
+            }
+            if (!(*q = jval(a, &p, depth + 1))) return nullptr;
+            (*q)->k = k;
+        }
+        p++;
+    } else if (*p == '"') {
+        p++;
+        j->t = 's';
+        if (!(j->s = jstr(&p))) return nullptr;
+    } else if (!strncmp(p, "true", 4)) j->t = 'n', j->n = 1, p += 4;
+    else if (!strncmp(p, "false", 5)) j->t = 'n', p += 5;
+    else if (!strncmp(p, "null", 4)) j->t = '0', p += 4;
+    else {
+        char *e;
+        j->t = 'n';
+        j->n = strtod(p, &e);
+        if (e == p) return nullptr;
+        p = e;
+    }
+    *pp = p;
+    return j;
+}
+
+static J *json(Arena *a, char *s) { return s ? jval(a, &s, 0) : nullptr; }
+
+static J *jget(const J *j, const char *k) {
+    if (j && j->t == '{')
+        for (J *i = j->kid; i; i = i->next)
+            if (!strcmp(i->k, k)) return i;
+    return nullptr;
+}
+
+static const char *js(const J *j, const char *k) {
+    j = jget(j, k);
+    return j && j->t == 's' ? j->s : nullptr;
+}
+
+static double jnum(const J *j, const char *k, double d) {
+    j = jget(j, k);
+    return j && j->t == 'n' ? j->n : d;
+}
+
+static char *slurp(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return nullptr;
+    if (fstat(fd, &st)) return close(fd), nullptr;
+    char *b = xalloc(st.st_size + 1);
+    ssize_t n = 0, r;
+    while (n < st.st_size && (r = read(fd, b + n, st.st_size - n)) > 0) n += r;
+    close(fd);
+    if (len) *len = n;
+    return b;
+}
+
+static void mkdirs(const char *file) {
+    char *p = fmt("%s", file);
+    for (char *q = p + 1; (q = strchr(q, '/')); *q++ = '/') {
+        *q = 0;
+        if (mkdir(p, 0755) && errno != EEXIST) die("cannot create %s: %s", p, strerror(errno));
+    }
+    free(p);
+}
+
+static bool sha1_ok(const char *path, const char *want) {
+    u8 h[EVP_MAX_MD_SIZE], b[65536];
+    char hex[41];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(c, EVP_sha1(), nullptr);
+    for (ssize_t n; (n = read(fd, b, sizeof b)) > 0;) EVP_DigestUpdate(c, b, n);
+    EVP_DigestFinal_ex(c, h, nullptr);
+    EVP_MD_CTX_free(c);
+    close(fd);
+    for (int i = 0; i < 20; i++) sprintf(hex + i * 2, "%02x", h[i]);
+    return !strcmp(hex, want);
+}
+
+typedef struct {
+    char *path, *url, sha[41];
+    i64 size;
+    int tries;
+    FILE *f;
+    bool ok;
+} Dl;
+
+static struct {
+    _Atomic i64 done, total;
+    atomic_int state, files;
+    _Atomic(const char *) err;
+} dl;
+
+static size_t on_body(char *p, size_t s, size_t n, void *u) {
+    dl.done += n;
+    return fwrite(p, s, n, u);
+}
+
+static void check_one(int i, void *u) {
+    Dl *d = (Dl *)u + i;
+    struct stat st;
+    d->ok = !stat(d->path, &st) && (!d->size || st.st_size == d->size) && sha1_ok(d->path, d->sha);
+}
+
+static CURL *dl_begin(Dl *d, CURL *e) {
+    char *part = fmt("%s.part", d->path);
+    mkdirs(d->path);
+    d->f = fopen(part, "ab");
+    free(part);
+    if (!d->f) return nullptr;
+    fseek(d->f, 0, SEEK_END);
+    if (!e) e = curl_easy_init();
+    curl_easy_reset(e);
+    curl_easy_setopt(e, CURLOPT_URL, d->url);
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(e, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, d->f);
+    curl_easy_setopt(e, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)ftell(d->f));
+    curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);
+    curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(e, CURLOPT_PRIVATE, d);
+    return e;
+}
+
+static bool download(Dl *d, int n) {
+    parallel(n, check_one, d);
+    CURLM *m = curl_multi_init();
+    curl_multi_setopt(m, CURLMOPT_MAX_HOST_CONNECTIONS, 8L);
+    int next = 0, live = 0;
+    bool ok = true;
+    for (int i = 0; i < n; i++)
+        if (!d[i].ok) atomic_fetch_add(&dl.total, d[i].size), atomic_fetch_add(&dl.files, 1);
+    do {
+        for (; next < n && live < 64 && ok; next++) {
+            if (d[next].ok) continue;
+            CURL *e = dl_begin(d + next, nullptr);
+            if (!e) ok = false;
+            else curl_multi_add_handle(m, e), live++;
+        }
+        int running, left;
+        curl_multi_perform(m, &running);
+        for (CURLMsg *g; (g = curl_multi_info_read(m, &left));) {
+            CURL *e = g->easy_handle;
+            CURLcode r = g->data.result;
+            Dl *t;
+            curl_easy_getinfo(e, CURLINFO_PRIVATE, &t);
+            curl_multi_remove_handle(m, e);
+            char *part = fmt("%s.part", t->path);
+            bool wrote = !fclose(t->f);
+            t->ok = wrote && sha1_ok(part, t->sha) && !rename(part, t->path);
+            if (!t->ok && (r == CURLE_OK || r == CURLE_RANGE_ERROR || r == CURLE_HTTP_RETURNED_ERROR)) unlink(part);
+            free(part);
+            if (t->ok) dl.files--;
+            if (!t->ok && ++t->tries < 4 && dl_begin(t, e)) curl_multi_add_handle(m, e);
+            else {
+                curl_easy_cleanup(e);
+                live--;
+                ok &= t->ok;
+            }
+        }
+        if (live) curl_multi_poll(m, nullptr, 0, 100, nullptr);
+    } while (live || (ok && next < n));
+    curl_multi_cleanup(m);
+    return ok;
+}
+
+typedef struct {
+    char *p;
+    size_t n;
+    long code;
+} Resp;
+
+static size_t on_mem(char *p, size_t s, size_t n, void *u) {
+    Resp *r = u;
+    if (r->n + s * n > 64 << 20) return 0;
+    char *q = realloc(r->p, r->n + s * n + 1);
+    if (!q) return 0;
+    r->p = q;
+    memcpy(q + r->n, p, s * n);
+    q[r->n += s * n] = 0;
+    return s * n;
+}
+
+static Resp http(const char *url, const char *body, const char *type, const char *bearer) {
+    Resp r = {};
+    CURL *e = curl_easy_init();
+    struct curl_slist *h = curl_slist_append(nullptr, "Accept: application/json");
+    if (type) {
+        char *t = fmt("Content-Type: %s", type);
+        h = curl_slist_append(h, t);
+        free(t);
+    }
+    if (bearer) {
+        char *t = fmt("Authorization: Bearer %s", bearer);
+        h = curl_slist_append(h, t);
+        OPENSSL_cleanse(t, strlen(t));
+        free(t);
+    }
+    curl_easy_setopt(e, CURLOPT_URL, url);
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(e, CURLOPT_HTTPHEADER, h);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_mem);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, &r);
+    curl_easy_setopt(e, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+    if (body) curl_easy_setopt(e, CURLOPT_POSTFIELDS, body);
+    if (curl_easy_perform(e) == CURLE_OK) curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &r.code);
+    curl_slist_free_all(h);
+    curl_easy_cleanup(e);
+    return r;
+}
+
+static void wipe(char **s) {
+    if (*s) OPENSSL_cleanse(*s, strlen(*s));
+    free(*s);
+    *s = nullptr;
+}
+
+static Dl entry(const J *j, char *path) {
+    Dl d = {.path = path, .size = (i64)jnum(j, "size", 0)};
+    const char *u = js(j, "url"), *s = js(j, "sha1");
+    if (!s) s = js(j, "hash");
+    if (s) snprintf(d.sha, sizeof d.sha, "%s", s);
+    if (u) d.url = fmt("%s", u);
+    return d;
+}
+
+static void dl_free(Dl *d, int n) {
+    for (int i = 0; i < n; i++) free(d[i].path), free(d[i].url);
+}
+
+static const char *fetch_core(void) {
+    char *vp = fmt("%s/versions/" VERSION ".json", home);
+    Arena a = nullptr;
+    const char *err = nullptr;
+    Resp r = http(MANIFEST, nullptr, nullptr, nullptr);
+    if (r.code == 200) {
+        J *m = jget(json(&a, r.p), "versions"), *v = m ? m->kid : nullptr;
+        while (v && (!js(v, "id") || strcmp(js(v, "id"), VERSION))) v = v->next;
+        Dl d = entry(v, fmt("%s", vp));
+        if (!v || !d.url) err = "Mojang's manifest does not list " VERSION;
+        else if (!download(&d, 1)) err = "Could not download " VERSION " metadata";
+        dl_free(&d, 1);
+    } else if (access(vp, R_OK)) err = "Cannot reach Mojang's version manifest";
+    if (!err) {
+        char *s = slurp(vp, nullptr);
+        J *v = json(&a, s);
+        Dl d[] = {entry(jget(jget(v, "downloads"), "client"), fmt("%s/versions/" VERSION ".jar", home)),
+                  entry(jget(v, "assetIndex"), fmt("%s/assets/index.json", home))};
+        if (!d[0].url || !d[1].url) err = "Version metadata is damaged";
+        else if (!download(d, 2)) err = "Could not download the official client files";
+        dl_free(d, 2);
+        afree(&a);
+        free(s);
+    }
+    afree(&a);
+    free(r.p);
+    free(vp);
+    return err;
+}
+
+static bool fetch_objects(void) {
+    char *p = fmt("%s/assets/index.json", home), *s = slurp(p, nullptr);
+    Arena a = nullptr;
+    J *o = jget(json(&a, s), "objects");
+    int n = 0;
+    for (J *i = o ? o->kid : nullptr; i; i = i->next) n++;
+    Dl *d = xalloc(n * sizeof *d);
+    n = 0;
+    for (J *i = o ? o->kid : nullptr; i; i = i->next) {
+        const char *h = js(i, "hash");
+        if (!h || strlen(h) != 40 || strspn(h, "0123456789abcdef") != 40) continue;
+        d[n] = entry(i, fmt("%s/assets/objects/%.2s/%s", home, h, h));
+        d[n++].url = fmt("https://resources.download.minecraft.net/%.2s/%s", h, h);
+    }
+    bool ok = n && download(d, n);
+    dl_free(d, n);
+    free(d);
+    afree(&a);
+    free(s);
+    free(p);
+    return ok;
+}
+
+enum { DL_CORE, DL_READY, DL_FAILED };
+
+static void *fetch_main(void *arg) {
+    const char *e = fetch_core();
+    dl.err = e;
+    dl.state = e ? DL_FAILED : DL_READY;
+    if (!e && !fetch_objects()) dl.err = "Some sound and language files are missing";
+    return arg;
+}
+
+typedef struct {
+    const u8 *name;
+    u32 off, csize, size;
+    u16 nlen, method;
+} Zent;
+
+static struct {
+    u8 *d;
+    size_t n;
+    Zent *e;
+    u32 *h, mask;
+    int count;
+} jar;
+
+static u32 hash(const void *p, size_t n) {
+    u32 h = 2166136261u;
+    for (const u8 *s = p; n--;) h = (h ^ *s++) * 16777619u;
+    return h;
+}
+
+static u32 le(const u8 *p, int n) {
+    u32 v = 0;
+    while (n--) v = v << 8 | p[n];
+    return v;
+}
+
+static bool jar_open(void) {
+    char *path = fmt("%s/versions/" VERSION ".jar", home);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    free(path);
+    if (fd < 0 || fstat(fd, &st) || st.st_size < 22) return false;
+    jar.n = st.st_size;
+    jar.d = mmap(nullptr, jar.n, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (jar.d == MAP_FAILED) return false;
+    const u8 *e = jar.d + jar.n - 22;
+    while (e > jar.d && le(e, 4) != 0x06054b50) e--;
+    if (e == jar.d) return false;
+    jar.count = le(e + 10, 2);
+    for (jar.mask = 1; jar.mask < (u32)jar.count * 2; jar.mask *= 2);
+    jar.h = xalloc(jar.mask-- * sizeof *jar.h);
+    jar.e = xalloc(jar.count * sizeof *jar.e);
+    size_t p = le(e + 16, 4);
+    for (int i = 0; i < jar.count; i++) {
+        const u8 *c = jar.d + p;
+        if (p + 46 > jar.n || le(c, 4) != 0x02014b50) return false;
+        jar.e[i] = (Zent){c + 46, le(c + 42, 4), le(c + 20, 4), le(c + 24, 4), le(c + 28, 2), le(c + 10, 2)};
+        p += 46 + le(c + 28, 2) + le(c + 30, 2) + le(c + 32, 2);
+        if (p > jar.n) return false;
+        u32 h = hash(c + 46, jar.e[i].nlen) & jar.mask;
+        while (jar.h[h]) h = (h + 1) & jar.mask;
+        jar.h[h] = i + 1;
+    }
+    return true;
+}
+
+static char *jar_get(const char *name, size_t *len) {
+    size_t nl = strlen(name);
+    for (u32 h = hash(name, nl) & jar.mask; jar.h[h]; h = (h + 1) & jar.mask) {
+        Zent *e = jar.e + jar.h[h] - 1;
+        if (e->nlen != nl || memcmp(e->name, name, nl)) continue;
+        const u8 *l = jar.d + e->off;
+        if (e->off + 30ul > jar.n) return nullptr;
+        l += 30 + le(l + 26, 2) + le(l + 28, 2);
+        if (l + e->csize > jar.d + jar.n) return nullptr;
+        char *o = xalloc(e->size + 1ul);
+        if (!e->method) memcpy(o, l, MIN(e->size, e->csize));
+        else {
+            struct libdeflate_decompressor *z = libdeflate_alloc_decompressor();
+            int r = libdeflate_deflate_decompress(z, l, e->csize, o, e->size, nullptr);
+            libdeflate_free_decompressor(z);
+            if (r) return free(o), nullptr;
+        }
+        if (len) *len = e->size;
+        return o;
+    }
+    return nullptr;
+}
+
+static const char *bare(const char *id) {
+    const char *c = id ? strchr(id, ':') : nullptr;
+    return c ? c + 1 : id;
+}
+
+static J *jar_json(Arena *a, const char *f, const char *id) {
+    char *p = fmt(f, bare(id)), *s = jar_get(p, nullptr);
+    free(p);
+    if (!s) return nullptr;
+    size_t n = strlen(s) + 1;
+    char *c = memcpy(anew(a, n), s, n);
+    free(s);
+    return json(a, c);
+}
+
+enum { AUTH_OUT, AUTH_BUSY, AUTH_IN, AUTH_ERR };
+static struct {
+    atomic_int state;
+    atomic_bool cancel;
+    char name[32], uuid[40], msg[256];
+    char *token;
+} auth;
+
+static const SecretSchema schema = {"dev.whisker.token", SECRET_SCHEMA_NONE, {{"account", SECRET_SCHEMA_ATTRIBUTE_STRING}, {}}, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static const char *client_id(void) {
+    const char *e = getenv("WHISKER_CLIENT_ID");
+    return e && *e ? e : WHISKER_CLIENT_ID;
+}
+
+static void b64url(const u8 *in, int n, char *out) {
+    EVP_EncodeBlock((u8 *)out, in, n);
+    for (char *p = out; *p; p++) {
+        if (*p == '+') *p = '-';
+        if (*p == '/') *p = '_';
+        if (*p == '=') *p = 0;
+    }
+}
+
+static void challenge(const char *verifier, char out[64]) {
+    u8 h[32];
+    EVP_Digest(verifier, strlen(verifier), h, nullptr, EVP_sha256(), nullptr);
+    b64url(h, 32, out);
+}
+
+static bool query(const char *req, const char *key, char *out, size_t cap) {
+    const char *p = strchr(req, '?'), *end = p ? p + strcspn(p, " \r\n") : nullptr;
+    size_t kl = strlen(key), n = 0;
+    while (p && p < end) {
+        p++;
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            for (p += kl + 1; p < end && *p != '&' && n + 1 < cap; p++) {
+                unsigned c;
+                if (*p == '%' && sscanf(p + 1, "%2x", &c) == 1) out[n++] = c, p += 2;
+                else out[n++] = *p;
+            }
+            out[n] = 0;
+            return true;
+        }
+        p = memchr(p, '&', end - p);
+    }
+    return false;
+}
+
+static char *esc(const char *s) {
+    char *e = curl_easy_escape(nullptr, s, 0), *r = fmt("%s", e);
+    curl_free(e);
+    return r;
+}
+
+static char *authorize_url(const char *id, int port, const char *chal, const char *state) {
+    char *i = esc(id);
+    char *u = fmt("https://login.live.com/oauth20_authorize.srf?client_id=%s&response_type=code"
+                  "&redirect_uri=http%%3A%%2F%%2Flocalhost%%3A%d&scope=XboxLive.signin%%20offline_access"
+                  "&code_challenge=%s&code_challenge_method=S256&state=%s", i, port, chal, state);
+    free(i);
+    return u;
+}
+
+static const char PAGE[] =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+    "<!doctype html><title>Whisker</title><body style='background:#1e1e2e;color:#cdd6f4;font:20px system-ui;"
+    "display:grid;place-content:center;height:90vh;text-align:center'><h1 style='color:#cba6f7'>Whisker</h1>"
+    "<p>You can close this tab and return to the game.";
+
+static const char *browser_login(char **refresh, char **access_) {
+    static char err[200];
+    u8 rnd[48];
+    char ver[72], st[24], chal[64], req[8192], code[4096], got[64];
+    if (RAND_bytes(rnd, 48) != 1) return "No secure randomness available";
+    b64url(rnd, 48, ver);
+    RAND_bytes(rnd, 15);
+    b64url(rnd, 15, st);
+    challenge(ver, chal);
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in ad = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof ad;
+    if (s < 0 || bind(s, (void *)&ad, al) || listen(s, 4) || getsockname(s, (void *)&ad, &al)) {
+        if (s >= 0) close(s);
+        return "Cannot listen for the sign-in response";
+    }
+    int port = ntohs(ad.sin_port);
+    char *url = authorize_url(client_id(), port, chal, st);
+    pid_t pid;
+    int sp = posix_spawnp(&pid, "xdg-open", nullptr, nullptr, (char *[]){"xdg-open", url, nullptr}, environ);
+    free(url);
+    if (sp) return close(s), "Cannot open your browser (xdg-open is missing)";
+    const char *e = "Sign-in timed out";
+    for (double end = now() + 300; now() < end;) {
+        if (auth.cancel) {
+            e = "Sign-in cancelled";
+            break;
+        }
+        struct pollfd p = {s, POLLIN, 0};
+        if (poll(&p, 1, 200) < 1) continue;
+        int c = accept4(s, nullptr, nullptr, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){.tv_sec = 5}, sizeof(struct timeval));
+        ssize_t n = recv(c, req, sizeof req - 1, 0);
+        req[MAX(n, 0)] = 0;
+        bool mine = query(req, "state", got, sizeof got) && !strcmp(got, st);
+        if (mine) send(c, PAGE, sizeof PAGE - 1, MSG_NOSIGNAL);
+        close(c);
+        if (!mine) continue;
+        e = query(req, "code", code, sizeof code) ? nullptr : "Microsoft sign-in was declined";
+        break;
+    }
+    close(s);
+    if (e) return e;
+    char *i = esc(client_id()), *cd = esc(code);
+    char *body = fmt("client_id=%s&grant_type=authorization_code&code=%s&code_verifier=%s&redirect_uri=http%%3A%%2F%%2Flocalhost%%3A%d", i, cd, ver, port);
+    Resp r = http("https://login.live.com/oauth20_token.srf", body, "application/x-www-form-urlencoded", nullptr);
+    wipe(&body);
+    wipe(&cd);
+    free(i);
+    OPENSSL_cleanse(code, sizeof code);
+    OPENSSL_cleanse(req, sizeof req);
+    Arena a = nullptr;
+    J *j = json(&a, r.p);
+    const char *at = js(j, "access_token"), *rt = js(j, "refresh_token"), *de = js(j, "error");
+    if (at && rt) *access_ = fmt("%s", at), *refresh = fmt("%s", rt);
+    else snprintf(err, sizeof err, "Microsoft rejected the sign-in (%s)", de ? de : "no response"), e = err;
+    afree(&a);
+    if (r.p) OPENSSL_cleanse(r.p, r.n);
+    free(r.p);
+    return e;
+}
+
+static const char *xerr(double x) {
+    switch ((i64)x) {
+    case 2148916233: return "This Microsoft account has no Xbox profile yet";
+    case 2148916235: return "Xbox Live is not available in your region";
+    case 2148916238: return "Child accounts must be added to a family first";
+    }
+    return "Xbox Live refused the sign-in";
+}
+
+static const char *minecraft_login(const char *ms) {
+    const char *e = nullptr;
+    Arena a = nullptr;
+    Resp x = {}, s = {}, m = {}, o = {}, p = {};
+    char *b = fmt("{\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"d=%s\"},"
+                  "\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}", ms);
+    x = http("https://user.auth.xboxlive.com/user/authenticate", b, "application/json", nullptr);
+    wipe(&b);
+    const char *t = js(json(&a, x.p), "Token");
+    if (!t) e = "Xbox Live did not accept the Microsoft account";
+    if (!e) {
+        b = fmt("{\"Properties\":{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"%s\"]},"
+                "\"RelyingParty\":\"rp://api.minecraftservices.com/\",\"TokenType\":\"JWT\"}", t);
+        s = http("https://xsts.auth.xboxlive.com/xsts/authorize", b, "application/json", nullptr);
+        wipe(&b);
+        J *j = json(&a, s.p), *xui = jget(jget(j, "DisplayClaims"), "xui");
+        const char *xt = js(j, "Token"), *uhs = xui ? js(xui->kid, "uhs") : nullptr;
+        if (!xt || !uhs) e = xerr(jnum(j, "XErr", 0));
+        else {
+            b = fmt("{\"identityToken\":\"XBL3.0 x=%s;%s\"}", uhs, xt);
+            m = http("https://api.minecraftservices.com/authentication/login_with_xbox", b, "application/json", nullptr);
+            wipe(&b);
+        }
+    }
+    const char *mc = e ? nullptr : js(json(&a, m.p), "access_token");
+    if (!e && !mc) e = m.code == 403 ? "This client ID is not approved for Minecraft sign-in yet" : "Minecraft Services refused the sign-in";
+    if (!e) {
+        o = http("https://api.minecraftservices.com/entitlements/mcstore", nullptr, nullptr, mc);
+        J *it = jget(json(&a, o.p), "items");
+        bool own = false;
+        for (J *i = it ? it->kid : nullptr; i; i = i->next) {
+            const char *n = js(i, "name");
+            own |= n && (!strcmp(n, "game_minecraft") || !strcmp(n, "product_minecraft"));
+        }
+        if (!own) e = "This account does not own Minecraft: Java Edition";
+    }
+    if (!e) {
+        p = http("https://api.minecraftservices.com/minecraft/profile", nullptr, nullptr, mc);
+        J *j = json(&a, p.p);
+        if (!js(j, "name") || !js(j, "id")) e = "This account has no Minecraft profile yet";
+        else {
+            snprintf(auth.name, sizeof auth.name, "%s", js(j, "name"));
+            snprintf(auth.uuid, sizeof auth.uuid, "%s", js(j, "id"));
+            auth.token = fmt("%s", mc);
+        }
+    }
+    for (Block *q = a; q; q = q->next) OPENSSL_cleanse(q->d, q->cap);
+    afree(&a);
+    Resp *all[] = {&x, &s, &m, &o, &p};
+    for (int i = 0; i < 5; i++) {
+        if (all[i]->p) OPENSSL_cleanse(all[i]->p, all[i]->n);
+        free(all[i]->p);
+    }
+    return e;
+}
+
+static void *auth_main(void *arg) {
+    bool interactive = arg != nullptr;
+    char *at = nullptr, *rt = nullptr;
+    const char *e = nullptr;
+    char *old = secret_password_lookup_sync(&schema, nullptr, nullptr, "account", "default", nullptr);
+    if (old) {
+        char *i = esc(client_id()), *o = esc(old);
+        char *b = fmt("client_id=%s&grant_type=refresh_token&refresh_token=%s&scope=XboxLive.signin%%20offline_access", i, o);
+        Resp r = http("https://login.live.com/oauth20_token.srf", b, "application/x-www-form-urlencoded", nullptr);
+        wipe(&b);
+        wipe(&o);
+        free(i);
+        secret_password_free(old);
+        Arena a = nullptr;
+        J *j = json(&a, r.p);
+        if (js(j, "access_token")) {
+            at = fmt("%s", js(j, "access_token"));
+            if (js(j, "refresh_token")) rt = fmt("%s", js(j, "refresh_token"));
+        } else if (r.code == 400) secret_password_clear_sync(&schema, nullptr, nullptr, "account", "default", nullptr);
+        afree(&a);
+        if (r.p) OPENSSL_cleanse(r.p, r.n);
+        free(r.p);
+    }
+    if (!at && !interactive) {
+        auth.state = AUTH_OUT;
+        return nullptr;
+    }
+    if (!at) e = browser_login(&rt, &at);
+    if (!e && rt && !secret_password_store_sync(&schema, SECRET_COLLECTION_DEFAULT, "Whisker sign-in", rt, nullptr, nullptr, "account", "default", nullptr))
+        fputs("whisker: no system keyring, you will sign in again next time\n", stderr);
+    if (!e) e = minecraft_login(at);
+    wipe(&at);
+    wipe(&rt);
+    if (e) snprintf(auth.msg, sizeof auth.msg, "%s", e);
+    auth.state = e ? AUTH_ERR : AUTH_IN;
+    return nullptr;
+}
+
+static void auth_start(bool interactive) {
+    static pthread_t t;
+    if (!*client_id()) {
+        snprintf(auth.msg, sizeof auth.msg, "No Microsoft client ID is configured (see README)");
+        auth.state = interactive ? AUTH_ERR : AUTH_OUT;
+        return;
+    }
+    auth.cancel = false;
+    auth.state = AUTH_BUSY;
+    if (pthread_create(&t, nullptr, auth_main, interactive ? &auth : nullptr)) die("cannot start sign-in");
+    pthread_detach(t);
+}
+
+static const char PROPSETS[] =
+"\nsnowy=true,false\naxis=x,y,z\nstage=0,1\nage=0,1,2,3,4;hanging=true,false;stage=0,1;waterlogged=true,false\n"
+"level=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\ndusted=0,1,2,3\nwaterlogged=true,false\n"
+"distance=1,2,3,4,5,6,7;persistent=true,false;waterlogged=true,false\nfacing=north,east,south,west,up,down;triggered=true,false\n"
+"instrument=harp,basedrum,snare,hat,bass,flute,bell,guitar,chime,xylophone,iron_xylophone,cow_bell,didgeridoo,bit,banjo,pling,trumpet,trumpet_exposed,trumpet_oxidized,trumpet_weathered,zombie,skeleton,creeper,dragon,wither_skeleton,piglin,custom_head;note=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24;powered=true,false\n"
+"facing=north,east,south,west;occupied=true,false;part=head,foot\n"
+"powered=true,false;shape=north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south;waterlogged=true,false\n"
+"extended=true,false;facing=north,east,south,west,up,down\nhalf=upper,lower\nfacing=north,east,south,west,up,down;short=true,false;type=normal,sticky\n"
+"facing=north,east,south,west;half=top,bottom;shape=straight,inner_left,inner_right,outer_left,outer_right;waterlogged=true,false\n"
+"type=top,bottom,double;waterlogged=true,false\nfacing=north,east,south,west,up,down;type=normal,sticky\nunstable=true,false\n"
+"facing=north,east,south,west;slot_0_occupied=true,false;slot_1_occupied=true,false;slot_2_occupied=true,false;slot_3_occupied=true,false;slot_4_occupied=true,false;slot_5_occupied=true,false\n"
+"facing=north,east,south,west;powered=true,false;side_chain=unconnected,right,center,left;waterlogged=true,false\nfacing=north,east,south,west\n"
+"age=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;east=true,false;north=true,false;south=true,false;up=true,false;west=true,false\n"
+"axis=x,y,z;creaking_heart_state=uprooted,dormant,awake;natural=true,false\n"
+"facing=north,east,south,west;type=single,left,right;waterlogged=true,false\n"
+"east=up,side,none;north=up,side,none;power=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;south=up,side,none;west=up,side,none\nage=0,1,2,3,4,5,6,7\n"
+"moisture=0,1,2,3,4,5,6,7\nfacing=north,east,south,west;lit=true,false\nrotation=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;waterlogged=true,false\n"
+"facing=north,east,south,west;half=upper,lower;hinge=left,right;open=true,false;powered=true,false\n"
+"facing=north,east,south,west;waterlogged=true,false\n"
+"shape=north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south,south_east,south_west,north_west,north_east;waterlogged=true,false\n"
+"attached=true,false;rotation=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;waterlogged=true,false\n"
+"face=floor,wall,ceiling;facing=north,east,south,west;powered=true,false\npowered=true,false\nlit=true,false\nlayers=1,2,3,4,5,6,7,8\n"
+"east=none,low,tall;north=none,low,tall;south=none,low,tall;up=true,false;waterlogged=true,false;west=none,low,tall\n"
+"age=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\nhas_record=true,false;playlist_mode=true,false\n"
+"east=true,false;north=true,false;south=true,false;waterlogged=true,false;west=true,false\naxis=x,z\nbites=0,1,2,3,4,5,6\n"
+"delay=1,2,3,4;facing=north,east,south,west;locked=true,false;powered=true,false\n"
+"facing=north,east,south,west;half=top,bottom;open=true,false;powered=true,false;waterlogged=true,false\n"
+"down=true,false;east=true,false;north=true,false;south=true,false;up=true,false;west=true,false\naxis=x,y,z;waterlogged=true,false\n"
+"east=true,false;north=true,false;south=true,false;up=true,false;west=true,false\n"
+"down=true,false;east=true,false;north=true,false;south=true,false;up=true,false;waterlogged=true,false;west=true,false\n"
+"facing=north,east,south,west;in_wall=true,false;open=true,false;powered=true,false\nage=0,1,2,3\n"
+"has_bottle_0=true,false;has_bottle_1=true,false;has_bottle_2=true,false\nlevel=1,2,3\neye=true,false;facing=north,east,south,west\n"
+"age=0,1,2;facing=north,east,south,west\nage=0,1;facing=north,east,south,west\nattached=true,false;facing=north,east,south,west;powered=true,false\n"
+"attached=true,false;disarmed=true,false;east=true,false;north=true,false;powered=true,false;south=true,false;west=true,false\n"
+"conditional=true,false;facing=north,east,south,west,up,down\npowered=true,false;rotation=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
+"facing=north,east,south,west;powered=true,false\npower=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
+"facing=north,east,south,west;mode=compare,subtract;powered=true,false\ninverted=true,false;power=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
+"enabled=true,false;facing=down,north,south,west,east\nlevel=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;waterlogged=true,false\n"
+"rotation=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\nfacing=north,east,south,west,up,down\nage=0,1,2,3,4,5\nage=0,1\nage=0,1,2,3,4;half=upper,lower\n"
+"facing=north,east,south,west,up,down;powered=true,false\nage=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25\n"
+"eggs=1,2,3,4;hatch=0,1,2\nhatch=0,1,2\nfacing=north,east,south,west;hydration=0,1,2,3;waterlogged=true,false\npickles=1,2,3,4;waterlogged=true,false\n"
+"age=0,1;leaves=none,small,large;stage=0,1\ndrag=true,false\nbottom=true,false;distance=0,1,2,3,4,5,6,7;waterlogged=true,false\n"
+"facing=north,east,south,west,up,down;open=true,false\nface=floor,wall,ceiling;facing=north,east,south,west\n"
+"facing=north,east,south,west;has_book=true,false;powered=true,false\n"
+"attachment=floor,ceiling,single_wall,double_wall;facing=north,east,south,west;powered=true,false\nhanging=true,false;waterlogged=true,false\n"
+"facing=north,east,south,west;lit=true,false;signal_fire=true,false;waterlogged=true,false\nmode=save,load,corner,data\n"
+"orientation=down_east,down_north,down_south,down_west,up_east,up_north,up_south,up_west,west_up,east_up,north_up,south_up\n"
+"mode=start,log,fail,accept\nlevel=0,1,2,3,4,5,6,7,8\nfacing=north,east,south,west;honey_level=0,1,2,3,4,5\ncharges=0,1,2,3,4\n"
+"candles=1,2,3,4;lit=true,false;waterlogged=true,false\nfacing=north,east,south,west,up,down;waterlogged=true,false\n"
+"potent_sulfur_state=dry,wet,dormant,erupting,continuous\n"
+"power=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;sculk_sensor_phase=inactive,active,cooldown;waterlogged=true,false\n"
+"facing=north,east,south,west;power=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;sculk_sensor_phase=inactive,active,cooldown;waterlogged=true,false\n"
+"bloom=true,false\ncan_summon=true,false;shrieking=true,false;waterlogged=true,false\nlit=true,false;powered=true,false\n"
+"copper_golem_pose=standing,sitting,running,star;facing=north,east,south,west;waterlogged=true,false\n"
+"facing=north,east,south,west,up,down;powered=true,false;waterlogged=true,false\n"
+"attached=true,false;thickness=tip_merge,tip,frustum,middle,base;vertical_direction=up,down;waterlogged=true,false\n"
+"thickness=tip_merge,tip,frustum,middle,base;vertical_direction=up,down;waterlogged=true,false\n"
+"age=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25;berries=true,false\nberries=true,false\n"
+"facing=north,east,south,west;flower_amount=1,2,3,4\nfacing=north,east,south,west;segment_amount=1,2,3,4\n"
+"facing=north,east,south,west;tilt=none,unstable,partial,full;waterlogged=true,false\n"
+"facing=north,east,south,west;half=upper,lower;waterlogged=true,false\ncracked=true,false;facing=north,east,south,west;waterlogged=true,false\n"
+"crafting=true,false;orientation=down_east,down_north,down_south,down_west,up_east,up_north,up_south,up_west,west_up,east_up,north_up,south_up;triggered=true,false\n"
+"ominous=true,false;trial_spawner_state=inactive,waiting_for_players,active,waiting_for_reward_ejection,ejecting_reward,cooldown\n"
+"facing=north,east,south,west;ominous=true,false;vault_state=inactive,active,unlocking,ejecting\n"
+"bottom=true,false;east=none,low,tall;north=none,low,tall;south=none,low,tall;west=none,low,tall\ntip=true,false\n";
+static const char BLOCKS[] =
+"air acr 0 0 0\nstone - 0 0 0\ngranite - 0 0 0\npolished_granite - 0 0 0\ndiorite - 0 0 0\npolished_diorite - 0 0 0\nandesite - 0 0 0\n"
+"polished_andesite - 0 0 0\ngrass_block - 0 1 1\ndirt - 0 0 0\ncoarse_dirt - 0 0 0\npodzol - 0 1 1\ncobblestone - 0 0 0\noak_planks - 0 0 0\n"
+"spruce_planks - 0 0 0\nbirch_planks - 0 0 0\njungle_planks - 0 0 0\nacacia_planks - 0 0 0\ncherry_planks - 0 0 0\ndark_oak_planks - 0 0 0\n"
+"pale_oak_wood - 0 2 1\npale_oak_planks - 0 0 0\nmangrove_planks - 0 0 0\npoplar_planks - 0 0 0\nbamboo_planks - 0 0 0\nbamboo_mosaic - 0 0 0\n"
+"oak_sapling c 0 3 0\nspruce_sapling c 0 3 0\nbirch_sapling c 0 3 0\njungle_sapling c 0 3 0\nacacia_sapling c 0 3 0\ncherry_sapling c 0 3 0\n"
+"dark_oak_sapling c 0 3 0\npale_oak_sapling c 0 3 0\nmangrove_propagule c 0 4 5\npoplar_sapling c 0 3 0\nbedrock - 0 0 0\nwater cr 0 5 0\n"
+"lava cr 15 5 0\nsand - 0 0 0\nsuspicious_sand - 0 6 0\nred_sand - 0 0 0\ngravel - 0 0 0\nsuspicious_gravel - 0 6 0\ngold_ore - 0 0 0\n"
+"deepslate_gold_ore - 0 0 0\niron_ore - 0 0 0\ndeepslate_iron_ore - 0 0 0\ncoal_ore - 0 0 0\ndeepslate_coal_ore - 0 0 0\nnether_gold_ore - 0 0 0\n"
+"oak_log - 0 2 1\nspruce_log - 0 2 1\nbirch_log - 0 2 1\njungle_log - 0 2 1\nacacia_log - 0 2 1\ncherry_log - 0 2 1\ndark_oak_log - 0 2 1\n"
+"pale_oak_log - 0 2 1\nmangrove_log - 0 2 1\npoplar_log - 0 2 1\nmangrove_roots o 0 7 1\nmuddy_mangrove_roots - 0 2 1\nbamboo_block - 0 2 1\n"
+"stripped_spruce_log - 0 2 1\nstripped_birch_log - 0 2 1\nstripped_jungle_log - 0 2 1\nstripped_acacia_log - 0 2 1\nstripped_cherry_log - 0 2 1\n"
+"stripped_dark_oak_log - 0 2 1\nstripped_pale_oak_log - 0 2 1\nstripped_oak_log - 0 2 1\nstripped_mangrove_log - 0 2 1\nstripped_poplar_log - 0 2 1\n"
+"stripped_bamboo_block - 0 2 1\noak_wood - 0 2 1\nspruce_wood - 0 2 1\nbirch_wood - 0 2 1\njungle_wood - 0 2 1\nacacia_wood - 0 2 1\n"
+"cherry_wood - 0 2 1\ndark_oak_wood - 0 2 1\nmangrove_wood - 0 2 1\npoplar_wood - 0 2 1\nstripped_oak_wood - 0 2 1\nstripped_spruce_wood - 0 2 1\n"
+"stripped_birch_wood - 0 2 1\nstripped_jungle_wood - 0 2 1\nstripped_acacia_wood - 0 2 1\nstripped_cherry_wood - 0 2 1\n"
+"stripped_dark_oak_wood - 0 2 1\nstripped_pale_oak_wood - 0 2 1\nstripped_mangrove_wood - 0 2 1\nstripped_poplar_wood - 0 2 1\noak_leaves o 0 8 27\n"
+"spruce_leaves o 0 8 27\nbirch_leaves o 0 8 27\njungle_leaves o 0 8 27\nacacia_leaves o 0 8 27\ncherry_leaves o 0 8 27\ndark_oak_leaves o 0 8 27\n"
+"pale_oak_leaves o 0 8 27\nmangrove_leaves o 0 8 27\nred_poplar_leaves o 0 8 27\norange_poplar_leaves o 0 8 27\nyellow_poplar_leaves o 0 8 27\n"
+"azalea_leaves o 0 8 27\nflowering_azalea_leaves o 0 8 27\nsponge - 0 0 0\nwet_sponge - 0 0 0\nglass o 0 0 0\nlapis_ore - 0 0 0\n"
+"deepslate_lapis_ore - 0 0 0\nlapis_block - 0 0 0\ndispenser - 0 9 1\nsandstone - 0 0 0\nchiseled_sandstone - 0 0 0\ncut_sandstone - 0 0 0\n"
+"note_block - 0 10 1\nwhite_bed - 0 11 3\norange_bed - 0 11 3\nmagenta_bed - 0 11 3\nlight_blue_bed - 0 11 3\nyellow_bed - 0 11 3\nlime_bed - 0 11 3\n"
+"pink_bed - 0 11 3\ngray_bed - 0 11 3\nlight_gray_bed - 0 11 3\ncyan_bed - 0 11 3\npurple_bed - 0 11 3\nblue_bed - 0 11 3\nbrown_bed - 0 11 3\n"
+"green_bed - 0 11 3\nred_bed - 0 11 3\nblack_bed - 0 11 3\nstraw_bed o 0 11 3\npowered_rail c 0 12 13\ndetector_rail c 0 12 13\n"
+"sticky_piston - 0 13 6\ncobweb c 0 0 0\nshort_grass cr 0 0 0\nfern cr 0 0 0\ndead_bush cr 0 0 0\nbush cr 0 0 0\nred_shrub cr 0 0 0\n"
+"short_dry_grass cr 0 0 0\ntall_dry_grass cr 0 0 0\nseagrass cr 0 0 0\ntall_seagrass cr 0 14 1\npiston - 0 13 6\npiston_head - 0 15 2\n"
+"white_wool - 0 0 0\norange_wool - 0 0 0\nmagenta_wool - 0 0 0\nlight_blue_wool - 0 0 0\nyellow_wool - 0 0 0\nlime_wool - 0 0 0\npink_wool - 0 0 0\n"
+"gray_wool - 0 0 0\nlight_gray_wool - 0 0 0\ncyan_wool - 0 0 0\npurple_wool - 0 0 0\nblue_wool - 0 0 0\nbrown_wool - 0 0 0\ngreen_wool - 0 0 0\n"
+"red_wool - 0 0 0\nblack_wool - 0 0 0\nwhite_wool_stairs - 0 16 11\norange_wool_stairs - 0 16 11\nmagenta_wool_stairs - 0 16 11\n"
+"light_blue_wool_stairs - 0 16 11\nyellow_wool_stairs - 0 16 11\nlime_wool_stairs - 0 16 11\npink_wool_stairs - 0 16 11\ngray_wool_stairs - 0 16 11\n"
+"light_gray_wool_stairs - 0 16 11\ncyan_wool_stairs - 0 16 11\npurple_wool_stairs - 0 16 11\nblue_wool_stairs - 0 16 11\nbrown_wool_stairs - 0 16 11\n"
+"green_wool_stairs - 0 16 11\nred_wool_stairs - 0 16 11\nblack_wool_stairs - 0 16 11\nwhite_wool_slab - 0 17 3\norange_wool_slab - 0 17 3\n"
+"magenta_wool_slab - 0 17 3\nlight_blue_wool_slab - 0 17 3\nyellow_wool_slab - 0 17 3\nlime_wool_slab - 0 17 3\npink_wool_slab - 0 17 3\n"
+"gray_wool_slab - 0 17 3\nlight_gray_wool_slab - 0 17 3\ncyan_wool_slab - 0 17 3\npurple_wool_slab - 0 17 3\nblue_wool_slab - 0 17 3\n"
+"brown_wool_slab - 0 17 3\ngreen_wool_slab - 0 17 3\nred_wool_slab - 0 17 3\nblack_wool_slab - 0 17 3\nmoving_piston o 0 18 0\ndandelion c 0 0 0\n"
+"golden_dandelion c 0 0 0\ntorchflower c 0 0 0\npoppy c 0 0 0\nblue_orchid c 0 0 0\nallium c 0 0 0\nazure_bluet c 0 0 0\nred_tulip c 0 0 0\n"
+"orange_tulip c 0 0 0\nwhite_tulip c 0 0 0\npink_tulip c 0 0 0\noxeye_daisy c 0 0 0\ncornflower c 0 0 0\nwither_rose c 0 0 0\n"
+"lily_of_the_valley c 0 0 0\nbrown_mushroom c 1 0 0\nred_mushroom c 0 0 0\ngold_block - 0 0 0\niron_block - 0 0 0\nbricks - 0 0 0\ntnt - 0 19 1\n"
+"bookshelf - 0 0 0\nchiseled_bookshelf - 0 20 63\nacacia_shelf - 0 21 9\nbamboo_shelf - 0 21 9\nbirch_shelf - 0 21 9\ncherry_shelf - 0 21 9\n"
+"crimson_shelf - 0 21 9\ndark_oak_shelf - 0 21 9\njungle_shelf - 0 21 9\nmangrove_shelf - 0 21 9\noak_shelf - 0 21 9\npale_oak_shelf - 0 21 9\n"
+"poplar_shelf - 0 21 9\nspruce_shelf - 0 21 9\nwarped_shelf - 0 21 9\nmossy_cobblestone - 0 0 0\nobsidian - 0 0 0\ntorch c 14 0 0\n"
+"wall_torch - 0 22 0\nfire cr 15 23 31\nsoul_fire cr 10 0 0\nspawner o 0 0 0\ncreaking_heart - 0 24 7\noak_stairs - 0 16 11\nchest - 0 25 1\n"
+"redstone_wire c 0 26 580\ndiamond_ore - 0 0 0\ndeepslate_diamond_ore - 0 0 0\ndiamond_block - 0 0 0\ncrafting_table - 0 0 0\nwheat c 0 27 0\n"
+"farmland - 0 28 0\nfurnace - L13 29 1\noak_sign c 0 30 17\nspruce_sign c 0 30 17\nbirch_sign c 0 30 17\nacacia_sign c 0 30 17\ncherry_sign c 0 30 17\n"
+"jungle_sign c 0 30 17\ndark_oak_sign c 0 30 17\npale_oak_sign c 0 30 17\nmangrove_sign c 0 30 17\npoplar_sign c 0 30 17\nbamboo_sign c 0 30 17\n"
+"oak_door o 0 31 11\nladder o 0 32 1\nrail c 0 33 1\ncobblestone_stairs - 0 16 11\noak_wall_sign - 0 32 1\nspruce_wall_sign - 0 32 1\n"
+"birch_wall_sign - 0 32 1\nacacia_wall_sign - 0 32 1\ncherry_wall_sign - 0 32 1\njungle_wall_sign - 0 32 1\ndark_oak_wall_sign - 0 32 1\n"
+"pale_oak_wall_sign - 0 32 1\nmangrove_wall_sign - 0 32 1\npoplar_wall_sign - 0 32 1\nbamboo_wall_sign - 0 32 1\noak_hanging_sign c 0 34 49\n"
+"spruce_hanging_sign c 0 34 49\nbirch_hanging_sign c 0 34 49\nacacia_hanging_sign c 0 34 49\ncherry_hanging_sign c 0 34 49\n"
+"jungle_hanging_sign c 0 34 49\ndark_oak_hanging_sign c 0 34 49\npale_oak_hanging_sign c 0 34 49\ncrimson_hanging_sign c 0 34 49\n"
+"warped_hanging_sign c 0 34 49\nmangrove_hanging_sign c 0 34 49\npoplar_hanging_sign c 0 34 49\nbamboo_hanging_sign c 0 34 49\n"
+"oak_wall_hanging_sign - 0 32 1\nspruce_wall_hanging_sign - 0 32 1\nbirch_wall_hanging_sign - 0 32 1\nacacia_wall_hanging_sign - 0 32 1\n"
+"cherry_wall_hanging_sign - 0 32 1\njungle_wall_hanging_sign - 0 32 1\ndark_oak_wall_hanging_sign - 0 32 1\npale_oak_wall_hanging_sign - 0 32 1\n"
+"mangrove_wall_hanging_sign - 0 32 1\npoplar_wall_hanging_sign - 0 32 1\ncrimson_wall_hanging_sign - 0 32 1\nwarped_wall_hanging_sign - 0 32 1\n"
+"bamboo_wall_hanging_sign - 0 32 1\nlever c 0 35 9\nstone_pressure_plate c 0 36 1\niron_door o 0 31 11\noak_pressure_plate c 0 36 1\n"
+"spruce_pressure_plate c 0 36 1\nbirch_pressure_plate c 0 36 1\njungle_pressure_plate c 0 36 1\nacacia_pressure_plate c 0 36 1\n"
+"cherry_pressure_plate c 0 36 1\ndark_oak_pressure_plate c 0 36 1\npale_oak_pressure_plate c 0 36 1\nmangrove_pressure_plate c 0 36 1\n"
+"poplar_pressure_plate c 0 36 1\nbamboo_pressure_plate c 0 36 1\nredstone_ore - L9 37 1\ndeepslate_redstone_ore - 0 37 1\nredstone_torch c L7 37 0\n"
+"redstone_wall_torch - 0 29 0\nstone_button c 0 35 9\nsnow r 0 38 0\nice o 0 0 0\nsnow_block - 0 0 0\nsnow_bricks - 0 0 0\nsnow_brick_slab - 0 17 3\n"
+"snow_brick_stairs - 0 16 11\nsnow_brick_wall - 0 39 3\ncactus - 0 40 0\ncactus_flower c 0 0 0\nclay - 0 0 0\nsugar_cane c 0 40 0\njukebox - 0 41 3\n"
+"oak_fence - 0 42 31\nnetherrack - 0 0 0\nsoul_sand - 0 0 0\nsoul_soil - 0 0 0\nbasalt - 0 2 1\npolished_basalt - 0 2 1\nsoul_torch c 10 0 0\n"
+"soul_wall_torch - 0 22 0\ncopper_torch c 14 0 0\ncopper_wall_torch - 0 22 0\nglowstone - 15 0 0\nnether_portal c 11 43 0\ncarved_pumpkin - 0 22 0\n"
+"jack_o_lantern - 15 22 0\ncake - 0 44 0\nrepeater - 0 45 3\nwhite_stained_glass - 0 0 0\norange_stained_glass - 0 0 0\nmagenta_stained_glass - 0 0 0\n"
+"light_blue_stained_glass - 0 0 0\nyellow_stained_glass - 0 0 0\nlime_stained_glass - 0 0 0\npink_stained_glass - 0 0 0\ngray_stained_glass - 0 0 0\n"
+"light_gray_stained_glass - 0 0 0\ncyan_stained_glass - 0 0 0\npurple_stained_glass - 0 0 0\nblue_stained_glass - 0 0 0\nbrown_stained_glass - 0 0 0\n"
+"green_stained_glass - 0 0 0\nred_stained_glass - 0 0 0\nblack_stained_glass - 0 0 0\noak_trapdoor o 0 46 15\nspruce_trapdoor o 0 46 15\n"
+"birch_trapdoor o 0 46 15\njungle_trapdoor o 0 46 15\nacacia_trapdoor o 0 46 15\ncherry_trapdoor o 0 46 15\ndark_oak_trapdoor o 0 46 15\n"
+"pale_oak_trapdoor o 0 46 15\nmangrove_trapdoor o 0 46 15\npoplar_trapdoor o 0 46 15\nbamboo_trapdoor o 0 46 15\nstone_bricks - 0 0 0\n"
+"mossy_stone_bricks - 0 0 0\ncracked_stone_bricks - 0 0 0\nchiseled_stone_bricks - 0 0 0\npacked_mud - 0 0 0\nmud_bricks - 0 0 0\n"
+"infested_stone - 0 0 0\ninfested_cobblestone - 0 0 0\ninfested_stone_bricks - 0 0 0\ninfested_mossy_stone_bricks - 0 0 0\n"
+"infested_cracked_stone_bricks - 0 0 0\ninfested_chiseled_stone_bricks - 0 0 0\nbrown_mushroom_block - 0 47 0\nred_mushroom_block - 0 47 0\n"
+"mushroom_stem - 0 47 0\niron_bars o 0 42 31\ncopper_bars - 0 42 31\nexposed_copper_bars - 0 42 31\nweathered_copper_bars - 0 42 31\n"
+"oxidized_copper_bars - 0 42 31\nwaxed_copper_bars - 0 42 31\nwaxed_exposed_copper_bars - 0 42 31\nwaxed_weathered_copper_bars - 0 42 31\n"
+"waxed_oxidized_copper_bars - 0 42 31\niron_chain o 0 48 3\ncopper_chain - 0 48 3\nexposed_copper_chain - 0 48 3\nweathered_copper_chain - 0 48 3\n"
+"oxidized_copper_chain - 0 48 3\nwaxed_copper_chain - 0 48 3\nwaxed_exposed_copper_chain - 0 48 3\nwaxed_weathered_copper_chain - 0 48 3\n"
+"waxed_oxidized_copper_chain - 0 48 3\nglass_pane o 0 42 31\npumpkin - 0 0 0\nmelon - 0 0 0\nattached_pumpkin_stem c 0 22 0\n"
+"attached_melon_stem c 0 22 0\npumpkin_stem c 0 27 0\nmelon_stem c 0 27 0\nvine cr 0 49 31\nglow_lichen cr S 50 127\nresin_clump cr 0 50 127\n"
+"oak_fence_gate - 0 51 7\nbrick_stairs - 0 16 11\nstone_brick_stairs - 0 16 11\nmud_brick_stairs - 0 16 11\nmycelium - 0 1 1\nlily_pad o 0 0 0\n"
+"resin_block - 0 0 0\nresin_bricks - 0 0 0\nresin_brick_stairs - 0 16 11\nresin_brick_slab - 0 17 3\nresin_brick_wall - 0 39 3\n"
+"chiseled_resin_bricks - 0 0 0\nnether_bricks - 0 0 0\nnether_brick_fence - 0 42 31\nnether_brick_stairs - 0 16 11\nnether_wart c 0 52 0\n"
+"enchanting_table - 7 0 0\nbrewing_stand o 1 53 7\ncauldron o 0 0 0\nwater_cauldron - 0 54 0\nlava_cauldron - 15 0 0\npowder_snow_cauldron - 0 54 0\n"
+"end_portal c 15 0 0\nend_portal_frame - 1 55 4\nend_stone - 0 0 0\ndragon_egg o 1 0 0\nredstone_lamp - L15 37 1\ncocoa o 0 56 0\n"
+"shelf_mushroom o 0 57 0\nsandstone_stairs - 0 16 11\nemerald_ore - 0 0 0\ndeepslate_emerald_ore - 0 0 0\nender_chest - 7 32 1\n"
+"tripwire_hook c 0 58 9\ntripwire c 0 59 127\nemerald_block - 0 0 0\nspruce_stairs - 0 16 11\nbirch_stairs - 0 16 11\njungle_stairs - 0 16 11\n"
+"command_block - 0 60 6\nbeacon o 15 0 0\ncobblestone_wall - 0 39 3\nmossy_cobblestone_wall - 0 39 3\nflower_pot o 0 0 0\npotted_torchflower o 0 0 0\n"
+"potted_oak_sapling o 0 0 0\npotted_spruce_sapling o 0 0 0\npotted_birch_sapling o 0 0 0\npotted_jungle_sapling o 0 0 0\n"
+"potted_acacia_sapling o 0 0 0\npotted_cherry_sapling o 0 0 0\npotted_dark_oak_sapling o 0 0 0\npotted_pale_oak_sapling o 0 0 0\n"
+"potted_poplar_sapling o 0 0 0\npotted_mangrove_propagule o 0 0 0\npotted_fern o 0 0 0\npotted_dandelion o 0 0 0\npotted_golden_dandelion o 0 0 0\n"
+"potted_poppy o 0 0 0\npotted_blue_orchid o 0 0 0\npotted_allium o 0 0 0\npotted_azure_bluet o 0 0 0\npotted_red_tulip o 0 0 0\n"
+"potted_orange_tulip o 0 0 0\npotted_white_tulip o 0 0 0\npotted_pink_tulip o 0 0 0\npotted_oxeye_daisy o 0 0 0\npotted_cornflower o 0 0 0\n"
+"potted_lily_of_the_valley o 0 0 0\npotted_wither_rose o 0 0 0\npotted_red_mushroom o 0 0 0\npotted_brown_mushroom o 0 0 0\npotted_dead_bush o 0 0 0\n"
+"potted_cactus o 0 0 0\ncarrots c 0 27 0\npotatoes c 0 27 0\noak_button c 0 35 9\nspruce_button c 0 35 9\nbirch_button c 0 35 9\n"
+"jungle_button c 0 35 9\nacacia_button c 0 35 9\ncherry_button c 0 35 9\ndark_oak_button c 0 35 9\npale_oak_button c 0 35 9\nmangrove_button c 0 35 9\n"
+"poplar_button c 0 35 9\nbamboo_button c 0 35 9\nskeleton_skull o 0 61 0\nskeleton_wall_skull - 0 62 0\nwither_skeleton_skull o 0 61 0\n"
+"wither_skeleton_wall_skull - 0 62 0\nzombie_head o 0 61 0\nzombie_wall_head - 0 62 0\nplayer_head o 0 61 0\nplayer_wall_head - 0 62 0\n"
+"creeper_head o 0 61 0\ncreeper_wall_head - 0 62 0\ndragon_head o 0 61 0\ndragon_wall_head - 0 62 0\npiglin_head o 0 61 0\npiglin_wall_head - 0 62 0\n"
+"anvil - 0 22 0\nchipped_anvil - 0 22 0\ndamaged_anvil - 0 22 0\ntrapped_chest - 0 25 1\nlight_weighted_pressure_plate c 0 63 0\n"
+"heavy_weighted_pressure_plate c 0 63 0\ncomparator - 0 64 1\ndaylight_detector - 0 65 16\nredstone_block - 0 0 0\nnether_quartz_ore - 0 0 0\n"
+"hopper o 0 66 0\nquartz_block - 0 0 0\nchiseled_quartz_block - 0 0 0\nquartz_pillar - 0 2 1\nquartz_stairs - 0 16 11\nactivator_rail c 0 12 13\n"
+"dropper - 0 9 1\nwhite_terracotta - 0 0 0\norange_terracotta - 0 0 0\nmagenta_terracotta - 0 0 0\nlight_blue_terracotta - 0 0 0\n"
+"yellow_terracotta - 0 0 0\nlime_terracotta - 0 0 0\npink_terracotta - 0 0 0\ngray_terracotta - 0 0 0\nlight_gray_terracotta - 0 0 0\n"
+"cyan_terracotta - 0 0 0\npurple_terracotta - 0 0 0\nblue_terracotta - 0 0 0\nbrown_terracotta - 0 0 0\ngreen_terracotta - 0 0 0\n"
+"red_terracotta - 0 0 0\nblack_terracotta - 0 0 0\nwhite_stained_glass_pane - 0 42 31\norange_stained_glass_pane - 0 42 31\n"
+"magenta_stained_glass_pane - 0 42 31\nlight_blue_stained_glass_pane - 0 42 31\nyellow_stained_glass_pane - 0 42 31\n"
+"lime_stained_glass_pane - 0 42 31\npink_stained_glass_pane - 0 42 31\ngray_stained_glass_pane - 0 42 31\nlight_gray_stained_glass_pane - 0 42 31\n"
+"cyan_stained_glass_pane - 0 42 31\npurple_stained_glass_pane - 0 42 31\nblue_stained_glass_pane - 0 42 31\nbrown_stained_glass_pane - 0 42 31\n"
+"green_stained_glass_pane - 0 42 31\nred_stained_glass_pane - 0 42 31\nblack_stained_glass_pane - 0 42 31\nacacia_stairs - 0 16 11\n"
+"cherry_stairs - 0 16 11\ndark_oak_stairs - 0 16 11\npale_oak_stairs - 0 16 11\nmangrove_stairs - 0 16 11\npoplar_stairs - 0 16 11\n"
+"bamboo_stairs - 0 16 11\nbamboo_mosaic_stairs - 0 16 11\nslime_block o 0 0 0\nbarrier o 0 7 1\nlight or S 67 31\niron_trapdoor o 0 46 15\n"
+"prismarine - 0 0 0\nprismarine_bricks - 0 0 0\ndark_prismarine - 0 0 0\nprismarine_stairs - 0 16 11\nprismarine_brick_stairs - 0 16 11\n"
+"dark_prismarine_stairs - 0 16 11\nprismarine_slab - 0 17 3\nprismarine_brick_slab - 0 17 3\ndark_prismarine_slab - 0 17 3\nsea_lantern - 15 0 0\n"
+"hay_block - 0 2 1\nwhite_carpet - 0 0 0\norange_carpet - 0 0 0\nmagenta_carpet - 0 0 0\nlight_blue_carpet - 0 0 0\nyellow_carpet - 0 0 0\n"
+"lime_carpet - 0 0 0\npink_carpet - 0 0 0\ngray_carpet - 0 0 0\nlight_gray_carpet - 0 0 0\ncyan_carpet - 0 0 0\npurple_carpet - 0 0 0\n"
+"blue_carpet - 0 0 0\nbrown_carpet - 0 0 0\ngreen_carpet - 0 0 0\nred_carpet - 0 0 0\nblack_carpet - 0 0 0\nterracotta - 0 0 0\ncoal_block - 0 0 0\n"
+"packed_ice - 0 0 0\npacked_ice_bricks - 0 0 0\npacked_ice_brick_slab - 0 17 3\npacked_ice_brick_stairs - 0 16 11\npacked_ice_brick_wall - 0 39 3\n"
+"chiseled_packed_ice - 0 0 0\nsunflower c 0 14 1\nlilac c 0 14 1\nrose_bush c 0 14 1\npeony c 0 14 1\ntall_grass cr 0 14 1\nlarge_fern cr 0 14 1\n"
+"white_banner - 0 68 8\norange_banner - 0 68 8\nmagenta_banner - 0 68 8\nlight_blue_banner - 0 68 8\nyellow_banner - 0 68 8\nlime_banner - 0 68 8\n"
+"pink_banner - 0 68 8\ngray_banner - 0 68 8\nlight_gray_banner - 0 68 8\ncyan_banner - 0 68 8\npurple_banner - 0 68 8\nblue_banner - 0 68 8\n"
+"brown_banner - 0 68 8\ngreen_banner - 0 68 8\nred_banner - 0 68 8\nblack_banner - 0 68 8\nwhite_wall_banner - 0 22 0\norange_wall_banner - 0 22 0\n"
+"magenta_wall_banner - 0 22 0\nlight_blue_wall_banner - 0 22 0\nyellow_wall_banner - 0 22 0\nlime_wall_banner - 0 22 0\npink_wall_banner - 0 22 0\n"
+"gray_wall_banner - 0 22 0\nlight_gray_wall_banner - 0 22 0\ncyan_wall_banner - 0 22 0\npurple_wall_banner - 0 22 0\nblue_wall_banner - 0 22 0\n"
+"brown_wall_banner - 0 22 0\ngreen_wall_banner - 0 22 0\nred_wall_banner - 0 22 0\nblack_wall_banner - 0 22 0\nred_sandstone - 0 0 0\n"
+"chiseled_red_sandstone - 0 0 0\ncut_red_sandstone - 0 0 0\nred_sandstone_stairs - 0 16 11\noak_slab - 0 17 3\nspruce_slab - 0 17 3\n"
+"birch_slab - 0 17 3\njungle_slab - 0 17 3\nacacia_slab - 0 17 3\ncherry_slab - 0 17 3\ndark_oak_slab - 0 17 3\npale_oak_slab - 0 17 3\n"
+"mangrove_slab - 0 17 3\npoplar_slab - 0 17 3\nbamboo_slab - 0 17 3\nbamboo_mosaic_slab - 0 17 3\nstone_slab - 0 17 3\nsandstone_slab - 0 17 3\n"
+"cut_sandstone_slab - 0 17 3\npetrified_oak_slab - 0 17 3\ncobblestone_slab - 0 17 3\nbrick_slab - 0 17 3\nstone_brick_slab - 0 17 3\n"
+"mud_brick_slab - 0 17 3\nnether_brick_slab - 0 17 3\nquartz_slab - 0 17 3\nred_sandstone_slab - 0 17 3\ncut_red_sandstone_slab - 0 17 3\n"
+"smooth_stone - 0 0 0\nsmooth_stone_slab - 0 17 3\nsmooth_sandstone - 0 0 0\nsmooth_quartz - 0 0 0\nsmooth_red_sandstone - 0 0 0\n"
+"spruce_fence_gate - 0 51 7\nbirch_fence_gate - 0 51 7\njungle_fence_gate - 0 51 7\nacacia_fence_gate - 0 51 7\ncherry_fence_gate - 0 51 7\n"
+"dark_oak_fence_gate - 0 51 7\npale_oak_fence_gate - 0 51 7\nmangrove_fence_gate - 0 51 7\npoplar_fence_gate - 0 51 7\nbamboo_fence_gate - 0 51 7\n"
+"spruce_fence - 0 42 31\nbirch_fence - 0 42 31\njungle_fence - 0 42 31\nacacia_fence - 0 42 31\ncherry_fence - 0 42 31\ndark_oak_fence - 0 42 31\n"
+"pale_oak_fence - 0 42 31\nmangrove_fence - 0 42 31\npoplar_fence - 0 42 31\nbamboo_fence - 0 42 31\nspruce_door o 0 31 11\nbirch_door o 0 31 11\n"
+"jungle_door o 0 31 11\nacacia_door o 0 31 11\ncherry_door o 0 31 11\ndark_oak_door o 0 31 11\npale_oak_door o 0 31 11\nmangrove_door o 0 31 11\n"
+"poplar_door o 0 31 11\nbamboo_door o 0 31 11\nend_rod o 14 69 4\nchorus_plant o 0 47 63\nchorus_flower o 0 70 0\npurpur_block - 0 0 0\n"
+"purpur_slab - 0 17 3\npurpur_pillar - 0 2 1\npurpur_stairs - 0 16 11\nend_stone_bricks - 0 0 0\ntorchflower_crop c 0 71 0\npitcher_crop c 0 72 1\n"
+"pitcher_plant c 0 14 1\nbeetroots c 0 52 0\ndirt_path - 0 0 0\nend_gateway c 15 0 0\nrepeating_command_block - 0 60 6\nchain_command_block - 0 60 6\n"
+"frosted_ice o 0 52 0\nbrittle_ice o 0 52 0\nmagma_block - 3 0 0\nnether_wart_block - 0 0 0\nred_nether_bricks - 0 0 0\nbone_block - 0 2 1\n"
+"structure_void cr 0 0 0\nobserver - 0 73 5\nshulker_box o 0 69 4\nwhite_shulker_box - 0 69 4\norange_shulker_box - 0 69 4\n"
+"magenta_shulker_box - 0 69 4\nlight_blue_shulker_box - 0 69 4\nyellow_shulker_box - 0 69 4\nlime_shulker_box - 0 69 4\npink_shulker_box - 0 69 4\n"
+"gray_shulker_box - 0 69 4\nlight_gray_shulker_box - 0 69 4\ncyan_shulker_box - 0 69 4\npurple_shulker_box - 0 69 4\nblue_shulker_box - 0 69 4\n"
+"brown_shulker_box - 0 69 4\ngreen_shulker_box - 0 69 4\nred_shulker_box - 0 69 4\nblack_shulker_box - 0 69 4\nwhite_glazed_terracotta - 0 22 0\n"
+"orange_glazed_terracotta - 0 22 0\nmagenta_glazed_terracotta - 0 22 0\nlight_blue_glazed_terracotta - 0 22 0\nyellow_glazed_terracotta - 0 22 0\n"
+"lime_glazed_terracotta - 0 22 0\npink_glazed_terracotta - 0 22 0\ngray_glazed_terracotta - 0 22 0\nlight_gray_glazed_terracotta - 0 22 0\n"
+"cyan_glazed_terracotta - 0 22 0\npurple_glazed_terracotta - 0 22 0\nblue_glazed_terracotta - 0 22 0\nbrown_glazed_terracotta - 0 22 0\n"
+"green_glazed_terracotta - 0 22 0\nred_glazed_terracotta - 0 22 0\nblack_glazed_terracotta - 0 22 0\nwhite_concrete - 0 0 0\norange_concrete - 0 0 0\n"
+"magenta_concrete - 0 0 0\nlight_blue_concrete - 0 0 0\nyellow_concrete - 0 0 0\nlime_concrete - 0 0 0\npink_concrete - 0 0 0\ngray_concrete - 0 0 0\n"
+"light_gray_concrete - 0 0 0\ncyan_concrete - 0 0 0\npurple_concrete - 0 0 0\nblue_concrete - 0 0 0\nbrown_concrete - 0 0 0\ngreen_concrete - 0 0 0\n"
+"red_concrete - 0 0 0\nblack_concrete - 0 0 0\nwhite_concrete_stairs - 0 16 11\norange_concrete_stairs - 0 16 11\nmagenta_concrete_stairs - 0 16 11\n"
+"light_blue_concrete_stairs - 0 16 11\nyellow_concrete_stairs - 0 16 11\nlime_concrete_stairs - 0 16 11\npink_concrete_stairs - 0 16 11\n"
+"gray_concrete_stairs - 0 16 11\nlight_gray_concrete_stairs - 0 16 11\ncyan_concrete_stairs - 0 16 11\npurple_concrete_stairs - 0 16 11\n"
+"blue_concrete_stairs - 0 16 11\nbrown_concrete_stairs - 0 16 11\ngreen_concrete_stairs - 0 16 11\nred_concrete_stairs - 0 16 11\n"
+"black_concrete_stairs - 0 16 11\nwhite_concrete_slab - 0 17 3\norange_concrete_slab - 0 17 3\nmagenta_concrete_slab - 0 17 3\n"
+"light_blue_concrete_slab - 0 17 3\nyellow_concrete_slab - 0 17 3\nlime_concrete_slab - 0 17 3\npink_concrete_slab - 0 17 3\n"
+"gray_concrete_slab - 0 17 3\nlight_gray_concrete_slab - 0 17 3\ncyan_concrete_slab - 0 17 3\npurple_concrete_slab - 0 17 3\n"
+"blue_concrete_slab - 0 17 3\nbrown_concrete_slab - 0 17 3\ngreen_concrete_slab - 0 17 3\nred_concrete_slab - 0 17 3\nblack_concrete_slab - 0 17 3\n"
+"white_concrete_powder - 0 0 0\norange_concrete_powder - 0 0 0\nmagenta_concrete_powder - 0 0 0\nlight_blue_concrete_powder - 0 0 0\n"
+"yellow_concrete_powder - 0 0 0\nlime_concrete_powder - 0 0 0\npink_concrete_powder - 0 0 0\ngray_concrete_powder - 0 0 0\n"
+"light_gray_concrete_powder - 0 0 0\ncyan_concrete_powder - 0 0 0\npurple_concrete_powder - 0 0 0\nblue_concrete_powder - 0 0 0\n"
+"brown_concrete_powder - 0 0 0\ngreen_concrete_powder - 0 0 0\nred_concrete_powder - 0 0 0\nblack_concrete_powder - 0 0 0\nkelp c 0 74 0\n"
+"kelp_plant c 0 0 0\ndried_kelp_block - 0 0 0\nturtle_egg o 0 75 0\nsniffer_egg o 0 76 0\ndried_ghast o 0 77 1\ndead_tube_coral_block - 0 0 0\n"
+"dead_brain_coral_block - 0 0 0\ndead_bubble_coral_block - 0 0 0\ndead_fire_coral_block - 0 0 0\ndead_horn_coral_block - 0 0 0\n"
+"tube_coral_block - 0 0 0\nbrain_coral_block - 0 0 0\nbubble_coral_block - 0 0 0\nfire_coral_block - 0 0 0\nhorn_coral_block - 0 0 0\n"
+"dead_tube_coral c 0 7 0\ndead_brain_coral c 0 7 0\ndead_bubble_coral c 0 7 0\ndead_fire_coral c 0 7 0\ndead_horn_coral c 0 7 0\ntube_coral c 0 7 0\n"
+"brain_coral c 0 7 0\nbubble_coral c 0 7 0\nfire_coral c 0 7 0\nhorn_coral c 0 7 0\ndead_tube_coral_fan c 0 7 0\ndead_brain_coral_fan c 0 7 0\n"
+"dead_bubble_coral_fan c 0 7 0\ndead_fire_coral_fan c 0 7 0\ndead_horn_coral_fan c 0 7 0\ntube_coral_fan c 0 7 0\nbrain_coral_fan c 0 7 0\n"
+"bubble_coral_fan c 0 7 0\nfire_coral_fan c 0 7 0\nhorn_coral_fan c 0 7 0\ndead_tube_coral_wall_fan - 0 32 0\ndead_brain_coral_wall_fan - 0 32 0\n"
+"dead_bubble_coral_wall_fan - 0 32 0\ndead_fire_coral_wall_fan - 0 32 0\ndead_horn_coral_wall_fan - 0 32 0\ntube_coral_wall_fan - 0 32 0\n"
+"brain_coral_wall_fan - 0 32 0\nbubble_coral_wall_fan - 0 32 0\nfire_coral_wall_fan - 0 32 0\nhorn_coral_wall_fan - 0 32 0\nsea_pickle o S 78 0\n"
+"blue_ice - 0 0 0\nconduit o 15 7 0\nbamboo_sapling c 0 0 0\nbamboo o 0 79 0\npotted_bamboo o 0 0 0\nvoid_air acr 0 0 0\ncave_air acr 0 0 0\n"
+"bubble_column cr 0 80 0\npolished_granite_stairs - 0 16 11\nsmooth_red_sandstone_stairs - 0 16 11\nmossy_stone_brick_stairs - 0 16 11\n"
+"polished_diorite_stairs - 0 16 11\nmossy_cobblestone_stairs - 0 16 11\nend_stone_brick_stairs - 0 16 11\nstone_stairs - 0 16 11\n"
+"smooth_sandstone_stairs - 0 16 11\nsmooth_quartz_stairs - 0 16 11\ngranite_stairs - 0 16 11\nandesite_stairs - 0 16 11\n"
+"red_nether_brick_stairs - 0 16 11\npolished_andesite_stairs - 0 16 11\ndiorite_stairs - 0 16 11\npolished_granite_slab - 0 17 3\n"
+"smooth_red_sandstone_slab - 0 17 3\nmossy_stone_brick_slab - 0 17 3\npolished_diorite_slab - 0 17 3\nmossy_cobblestone_slab - 0 17 3\n"
+"end_stone_brick_slab - 0 17 3\nsmooth_sandstone_slab - 0 17 3\nsmooth_quartz_slab - 0 17 3\ngranite_slab - 0 17 3\nandesite_slab - 0 17 3\n"
+"red_nether_brick_slab - 0 17 3\npolished_andesite_slab - 0 17 3\ndiorite_slab - 0 17 3\nbrick_wall - 0 39 3\nprismarine_wall - 0 39 3\n"
+"red_sandstone_wall - 0 39 3\nmossy_stone_brick_wall - 0 39 3\ngranite_wall - 0 39 3\nstone_brick_wall - 0 39 3\nmud_brick_wall - 0 39 3\n"
+"nether_brick_wall - 0 39 3\nandesite_wall - 0 39 3\nred_nether_brick_wall - 0 39 3\nsandstone_wall - 0 39 3\nend_stone_brick_wall - 0 39 3\n"
+"diorite_wall - 0 39 3\nscaffolding c 0 81 31\nloom - 0 22 0\nbarrel - 0 82 1\nsmoker - L13 29 1\nblast_furnace - L13 29 1\ncartography_table - 0 0 0\n"
+"fletching_table - 0 0 0\ngrindstone - 0 83 4\nlectern - 0 84 3\nsmithing_table - 0 0 0\nstonecutter - 0 22 0\nbell - 0 85 1\nlantern o 15 86 3\n"
+"soul_lantern o 10 86 3\ncopper_lantern - 0 86 3\nexposed_copper_lantern - 0 86 3\nweathered_copper_lantern - 0 86 3\n"
+"oxidized_copper_lantern - 0 86 3\nwaxed_copper_lantern - 0 86 3\nwaxed_exposed_copper_lantern - 0 86 3\nwaxed_weathered_copper_lantern - 0 86 3\n"
+"waxed_oxidized_copper_lantern - 0 86 3\ncampfire o L15 87 3\nsoul_campfire o L10 87 3\nsweet_berry_bush c 0 52 0\nwarped_stem - 0 2 1\n"
+"stripped_warped_stem - 0 2 1\nwarped_hyphae - 0 2 1\nstripped_warped_hyphae - 0 2 1\nwarped_nylium - 0 0 0\nwarped_fungus c 0 0 0\n"
+"warped_wart_block - 0 0 0\nwarped_roots cr 0 0 0\nnether_sprouts cr 0 0 0\ncrimson_stem - 0 2 1\nstripped_crimson_stem - 0 2 1\n"
+"crimson_hyphae - 0 2 1\nstripped_crimson_hyphae - 0 2 1\ncrimson_nylium - 0 0 0\ncrimson_fungus c 0 0 0\nshroomlight - 15 0 0\n"
+"weeping_vines c 0 74 0\nweeping_vines_plant c 0 0 0\ntwisting_vines c 0 74 0\ntwisting_vines_plant c 0 0 0\ncrimson_roots cr 0 0 0\n"
+"crimson_planks - 0 0 0\nwarped_planks - 0 0 0\ncrimson_slab - 0 17 3\nwarped_slab - 0 17 3\ncrimson_pressure_plate c 0 36 1\n"
+"warped_pressure_plate c 0 36 1\ncrimson_fence - 0 42 31\nwarped_fence - 0 42 31\ncrimson_trapdoor o 0 46 15\nwarped_trapdoor o 0 46 15\n"
+"crimson_fence_gate - 0 51 7\nwarped_fence_gate - 0 51 7\ncrimson_stairs - 0 16 11\nwarped_stairs - 0 16 11\ncrimson_button c 0 35 9\n"
+"warped_button c 0 35 9\ncrimson_door o 0 31 11\nwarped_door o 0 31 11\ncrimson_sign c 0 30 17\nwarped_sign c 0 30 17\ncrimson_wall_sign - 0 32 1\n"
+"warped_wall_sign - 0 32 1\nstructure_block - 0 88 1\njigsaw - 0 89 10\ntest_block - 0 90 0\ntest_instance_block o 0 0 0\ncomposter - 0 91 0\n"
+"target - 0 63 0\nbee_nest - 0 92 0\nbeehive - 0 92 0\nhoney_block o 0 0 0\nhoneycomb_block - 0 0 0\nnetherite_block - 0 0 0\nancient_debris - 0 0 0\n"
+"crying_obsidian - 10 0 0\nrespawn_anchor - S 93 0\npotted_crimson_fungus o 0 0 0\npotted_warped_fungus o 0 0 0\npotted_crimson_roots o 0 0 0\n"
+"potted_warped_roots o 0 0 0\nlodestone - 0 0 0\nblackstone - 0 0 0\nblackstone_stairs - 0 16 11\nblackstone_wall - 0 39 3\nblackstone_slab - 0 17 3\n"
+"polished_blackstone - 0 0 0\npolished_blackstone_bricks - 0 0 0\ncracked_polished_blackstone_bricks - 0 0 0\nchiseled_polished_blackstone - 0 0 0\n"
+"polished_blackstone_brick_slab - 0 17 3\npolished_blackstone_brick_stairs - 0 16 11\npolished_blackstone_brick_wall - 0 39 3\n"
+"gilded_blackstone - 0 0 0\npolished_blackstone_stairs - 0 16 11\npolished_blackstone_slab - 0 17 3\npolished_blackstone_pressure_plate c 0 36 1\n"
+"polished_blackstone_button c 0 35 9\npolished_blackstone_wall - 0 39 3\nchiseled_nether_bricks - 0 0 0\ncracked_nether_bricks - 0 0 0\n"
+"quartz_bricks - 0 0 0\ncandle o 0 94 3\nwhite_candle - 0 94 3\norange_candle - 0 94 3\nmagenta_candle - 0 94 3\nlight_blue_candle - 0 94 3\n"
+"yellow_candle - 0 94 3\nlime_candle - 0 94 3\npink_candle - 0 94 3\ngray_candle - 0 94 3\nlight_gray_candle - 0 94 3\ncyan_candle - 0 94 3\n"
+"purple_candle - 0 94 3\nblue_candle - 0 94 3\nbrown_candle - 0 94 3\ngreen_candle - 0 94 3\nred_candle - 0 94 3\nblack_candle - 0 94 3\n"
+"candle_cake - L3 37 1\nwhite_candle_cake - 0 37 1\norange_candle_cake - 0 37 1\nmagenta_candle_cake - 0 37 1\nlight_blue_candle_cake - 0 37 1\n"
+"yellow_candle_cake - 0 37 1\nlime_candle_cake - 0 37 1\npink_candle_cake - 0 37 1\ngray_candle_cake - 0 37 1\nlight_gray_candle_cake - 0 37 1\n"
+"cyan_candle_cake - 0 37 1\npurple_candle_cake - 0 37 1\nblue_candle_cake - 0 37 1\nbrown_candle_cake - 0 37 1\ngreen_candle_cake - 0 37 1\n"
+"red_candle_cake - 0 37 1\nblack_candle_cake - 0 37 1\namethyst_block - 0 0 0\nice_crystal o 4 95 9\nbudding_amethyst - 0 0 0\n"
+"amethyst_cluster o 5 95 9\nlarge_amethyst_bud - 4 95 9\nmedium_amethyst_bud - 2 95 9\nsmall_amethyst_bud - 1 95 9\ntuff - 0 0 0\ntuff_slab - 0 17 3\n"
+"tuff_stairs - 0 16 11\ntuff_wall - 0 39 3\npolished_tuff - 0 0 0\npolished_tuff_slab - 0 17 3\npolished_tuff_stairs - 0 16 11\n"
+"polished_tuff_wall - 0 39 3\nchiseled_tuff - 0 0 0\ntuff_bricks - 0 0 0\ntuff_brick_slab - 0 17 3\ntuff_brick_stairs - 0 16 11\n"
+"tuff_brick_wall - 0 39 3\nchiseled_tuff_bricks - 0 0 0\nsulfur - 0 0 0\npotent_sulfur - 0 96 0\nsulfur_slab - 0 17 3\nsulfur_stairs - 0 16 11\n"
+"sulfur_wall - 0 39 3\npolished_sulfur - 0 0 0\npolished_sulfur_slab - 0 17 3\npolished_sulfur_stairs - 0 16 11\npolished_sulfur_wall - 0 39 3\n"
+"sulfur_bricks - 0 0 0\nsulfur_brick_slab - 0 17 3\nsulfur_brick_stairs - 0 16 11\nsulfur_brick_wall - 0 39 3\nchiseled_sulfur - 0 0 0\n"
+"cinnabar - 0 0 0\ncinnabar_slab - 0 17 3\ncinnabar_stairs - 0 16 11\ncinnabar_wall - 0 39 3\npolished_cinnabar - 0 0 0\n"
+"polished_cinnabar_slab - 0 17 3\npolished_cinnabar_stairs - 0 16 11\npolished_cinnabar_wall - 0 39 3\ncinnabar_bricks - 0 0 0\n"
+"cinnabar_brick_slab - 0 17 3\ncinnabar_brick_stairs - 0 16 11\ncinnabar_brick_wall - 0 39 3\nchiseled_cinnabar - 0 0 0\ncalcite - 0 0 0\n"
+"calcite_pillar - 0 2 1\ncalcite_slab - 0 17 3\ncalcite_stairs - 0 16 11\ncalcite_wall - 0 39 3\npolished_calcite - 0 0 0\n"
+"polished_calcite_slab - 0 17 3\npolished_calcite_stairs - 0 16 11\npolished_calcite_wall - 0 39 3\npolished_calcite_bricks - 0 0 0\n"
+"polished_calcite_brick_slab - 0 17 3\npolished_calcite_brick_stairs - 0 16 11\npolished_calcite_brick_wall - 0 39 3\ntinted_glass o 0 0 0\n"
+"powder_snow o 0 0 0\nsculk_sensor - 1 97 1\ncalibrated_sculk_sensor - 0 98 0\nsculk - 0 0 0\nsculk_vein c 0 50 127\nsculk_catalyst - 6 99 1\n"
+"sculk_shrieker - 0 100 7\nchiseled_soulshale - 0 0 0\ncopper_block - 0 0 0\nexposed_copper - 0 0 0\nweathered_copper - 0 0 0\n"
+"oxidized_copper - 0 0 0\nwaxed_copper_block - 0 0 0\nwaxed_exposed_copper - 0 0 0\nwaxed_weathered_copper - 0 0 0\nwaxed_oxidized_copper - 0 0 0\n"
+"copper_ore - 0 0 0\ndeepslate_copper_ore - 0 0 0\ncut_copper - 0 0 0\nexposed_cut_copper - 0 0 0\nweathered_cut_copper - 0 0 0\n"
+"oxidized_cut_copper - 0 0 0\nwaxed_cut_copper - 0 0 0\nwaxed_exposed_cut_copper - 0 0 0\nwaxed_weathered_cut_copper - 0 0 0\n"
+"waxed_oxidized_cut_copper - 0 0 0\nchiseled_copper - 0 0 0\nexposed_chiseled_copper - 0 0 0\nweathered_chiseled_copper - 0 0 0\n"
+"oxidized_chiseled_copper - 0 0 0\nwaxed_chiseled_copper - 0 0 0\nwaxed_exposed_chiseled_copper - 0 0 0\nwaxed_weathered_chiseled_copper - 0 0 0\n"
+"waxed_oxidized_chiseled_copper - 0 0 0\ncut_copper_stairs - 0 16 11\nexposed_cut_copper_stairs - 0 16 11\nweathered_cut_copper_stairs - 0 16 11\n"
+"oxidized_cut_copper_stairs - 0 16 11\nwaxed_cut_copper_stairs - 0 16 11\nwaxed_exposed_cut_copper_stairs - 0 16 11\n"
+"waxed_weathered_cut_copper_stairs - 0 16 11\nwaxed_oxidized_cut_copper_stairs - 0 16 11\ncut_copper_slab - 0 17 3\nexposed_cut_copper_slab - 0 17 3\n"
+"weathered_cut_copper_slab - 0 17 3\noxidized_cut_copper_slab - 0 17 3\nwaxed_cut_copper_slab - 0 17 3\nwaxed_exposed_cut_copper_slab - 0 17 3\n"
+"waxed_weathered_cut_copper_slab - 0 17 3\nwaxed_oxidized_cut_copper_slab - 0 17 3\ncopper_door - 0 31 11\nexposed_copper_door - 0 31 11\n"
+"weathered_copper_door - 0 31 11\noxidized_copper_door - 0 31 11\nwaxed_copper_door - 0 31 11\nwaxed_exposed_copper_door - 0 31 11\n"
+"waxed_weathered_copper_door - 0 31 11\nwaxed_oxidized_copper_door - 0 31 11\ncopper_trapdoor - 0 46 15\nexposed_copper_trapdoor - 0 46 15\n"
+"weathered_copper_trapdoor - 0 46 15\noxidized_copper_trapdoor - 0 46 15\nwaxed_copper_trapdoor - 0 46 15\nwaxed_exposed_copper_trapdoor - 0 46 15\n"
+"waxed_weathered_copper_trapdoor - 0 46 15\nwaxed_oxidized_copper_trapdoor - 0 46 15\ncopper_grate - 0 7 1\nexposed_copper_grate - 0 7 1\n"
+"weathered_copper_grate - 0 7 1\noxidized_copper_grate - 0 7 1\nwaxed_copper_grate - 0 7 1\nwaxed_exposed_copper_grate - 0 7 1\n"
+"waxed_weathered_copper_grate - 0 7 1\nwaxed_oxidized_copper_grate - 0 7 1\ncopper_bulb - 0 101 3\nexposed_copper_bulb - 0 101 3\n"
+"weathered_copper_bulb - 0 101 3\noxidized_copper_bulb - 0 101 3\nwaxed_copper_bulb - 0 101 3\nwaxed_exposed_copper_bulb - 0 101 3\n"
+"waxed_weathered_copper_bulb - 0 101 3\nwaxed_oxidized_copper_bulb - 0 101 3\ncopper_chest - 0 25 1\nexposed_copper_chest - 0 25 1\n"
+"weathered_copper_chest - 0 25 1\noxidized_copper_chest - 0 25 1\nwaxed_copper_chest - 0 25 1\nwaxed_exposed_copper_chest - 0 25 1\n"
+"waxed_weathered_copper_chest - 0 25 1\nwaxed_oxidized_copper_chest - 0 25 1\ncopper_golem_statue - 0 102 1\nexposed_copper_golem_statue - 0 102 1\n"
+"weathered_copper_golem_statue - 0 102 1\noxidized_copper_golem_statue - 0 102 1\nwaxed_copper_golem_statue - 0 102 1\n"
+"waxed_exposed_copper_golem_statue - 0 102 1\nwaxed_weathered_copper_golem_statue - 0 102 1\nwaxed_oxidized_copper_golem_statue - 0 102 1\n"
+"lightning_rod - 0 103 19\nexposed_lightning_rod - 0 103 19\nweathered_lightning_rod - 0 103 19\noxidized_lightning_rod - 0 103 19\n"
+"waxed_lightning_rod - 0 103 19\nwaxed_exposed_lightning_rod - 0 103 19\nwaxed_weathered_lightning_rod - 0 103 19\n"
+"waxed_oxidized_lightning_rod - 0 103 19\ndripstone_block - 0 0 0\nicicle o 0 104 20\npointed_dripstone o 0 105 5\nsulfur_spike o 0 105 5\n"
+"cave_vines c S 106 1\ncave_vines_plant c S 107 1\nspore_blossom c 0 0 0\nazalea o 0 0 0\nflowering_azalea o 0 0 0\nmoss_carpet - 0 0 0\n"
+"pink_petals c 0 108 0\nwildflowers c 0 108 0\nleaf_litter cr 0 109 0\nmoss_block - 0 0 0\nbig_dripleaf - 0 110 1\nbig_dripleaf_stem c 0 32 1\n"
+"small_dripleaf c 0 111 3\nhanging_roots cr 0 7 1\nrooted_dirt - 0 0 0\nmud - 0 0 0\ndeepslate - 0 2 1\ncobbled_deepslate - 0 0 0\n"
+"cobbled_deepslate_stairs - 0 16 11\ncobbled_deepslate_slab - 0 17 3\ncobbled_deepslate_wall - 0 39 3\npolished_deepslate - 0 0 0\n"
+"polished_deepslate_stairs - 0 16 11\npolished_deepslate_slab - 0 17 3\npolished_deepslate_wall - 0 39 3\ndeepslate_tiles - 0 0 0\n"
+"deepslate_tile_stairs - 0 16 11\ndeepslate_tile_slab - 0 17 3\ndeepslate_tile_wall - 0 39 3\ndeepslate_bricks - 0 0 0\n"
+"deepslate_brick_stairs - 0 16 11\ndeepslate_brick_slab - 0 17 3\ndeepslate_brick_wall - 0 39 3\nchiseled_deepslate - 0 0 0\n"
+"cracked_deepslate_bricks - 0 0 0\ncracked_deepslate_tiles - 0 0 0\ninfested_deepslate - 0 2 1\nsmooth_basalt - 0 0 0\nraw_iron_block - 0 0 0\n"
+"raw_copper_block - 0 0 0\nraw_gold_block - 0 0 0\npotted_azalea_bush o 0 0 0\npotted_flowering_azalea_bush o 0 0 0\nochre_froglight - 15 2 1\n"
+"verdant_froglight - 15 2 1\npearlescent_froglight - 15 2 1\nfrogspawn co 0 0 0\nreinforced_deepslate - 0 0 0\ndecorated_pot o 0 112 9\n"
+"crafter - 0 113 45\ntrial_spawner o S 114 6\nvault o S 115 4\nheavy_core - 0 7 1\npale_moss_block - 0 0 0\npale_moss_carpet o 0 116 0\n"
+"pale_hanging_moss c 0 117 0\nopen_eyeblossom c 0 0 0\nclosed_eyeblossom c 0 0 0\npotted_open_eyeblossom o 0 0 0\npotted_closed_eyeblossom o 0 0 0\n"
+"firefly_bush c 2 0 0\n";
+enum { MINY = -64, HEIGHT = 384, CELLS = 256 * HEIGHT };
+enum { F_AIR = 1, F_NOCOL = 2, F_REPL = 4, F_NOOCC = 8, F_WATER = 16, F_LAVA = 32, F_LEAF = 64, F_SELF = 128 };
+enum { T_NONE, T_GRASS, T_FOLIAGE, T_WATER, T_DRY, T_CONST };
+
+typedef struct {
+    char name[48];
+    char *prop[12];
+    u8 nval[12], nprop, flags, light, tint;
+    char lk;
+    u16 first, count, def;
+    u32 color;
+} Blk;
+
+static Blk blk[1400];
+static u16 *state_blk, blk_hash[4096], nstates;
+static int nblk;
+
+static Blk *block(const char *id) {
+    id = bare(id);
+    for (u32 h = hash(id, strlen(id)) & 4095; blk_hash[h]; h = (h + 1) & 4095)
+        if (!strcmp(blk[blk_hash[h] - 1].name, id)) return blk + blk_hash[h] - 1;
+    return nullptr;
+}
+
+static int val_index(const Blk *b, int p, const char *v, size_t n) {
+    const char *s = strchr(b->prop[p], '=') + 1;
+    for (int i = 0; i < b->nval[p]; i++) {
+        size_t l = strcspn(s, ",;\n");
+        if (l == n && !memcmp(s, v, n)) return i;
+        s += l + 1;
+    }
+    return -1;
+}
+
+static int prop_index(const Blk *b, const char *k, size_t n) {
+    for (int p = 0; p < b->nprop; p++)
+        if (!strncmp(b->prop[p], k, n) && b->prop[p][n] == '=') return p;
+    return -1;
+}
+
+static int state_val(const Blk *b, int state, int p) {
+    int r = state - b->first;
+    for (int i = b->nprop - 1; i > p; i--) r /= b->nval[i];
+    return r % b->nval[p];
+}
+
+static const char *state_str(const Blk *b, int state, int p, size_t *n) {
+    const char *s = strchr(b->prop[p], '=') + 1;
+    for (int i = state_val(b, state, p); i--;) s += strcspn(s, ",;\n") + 1;
+    *n = strcspn(s, ",;\n");
+    return s;
+}
+
+static bool state_is(int st, const char *k, const char *v) {
+    const Blk *b = blk + state_blk[st];
+    int p = prop_index(b, k, strlen(k));
+    return p >= 0 && state_val(b, st, p) == val_index(b, p, v, strlen(v));
+}
+
+static int state_of(const J *j) {
+    const char *id = j->t == 's' ? j->s : js(j, "Name");
+    if (!id) id = js(j, "id");
+    Blk *b = block(id ? id : "air");
+    if (!b) die("unknown block %s", id);
+    int st = b->first + b->def;
+    J *ps = jget(j, "Properties");
+    if (!ps) ps = jget(j, "properties");
+    for (J *p = ps ? ps->kid : nullptr; p; p = p->next) {
+        int i = prop_index(b, p->k, strlen(p->k)), v = i < 0 || p->t != 's' ? -1 : val_index(b, i, p->s, strlen(p->s)), m = 1;
+        if (v < 0) die("bad property %s on %s", p->k, id);
+        for (int q = b->nprop - 1; q > i; q--) m *= b->nval[q];
+        st += (v - state_val(b, st, i)) * m;
+    }
+    return st;
+}
+
+static u16 S_AIR, S_WATER, S_LAVA, S_STONE, S_DIRT, S_BEDROCK;
+
+static void blocks_init(void) {
+    static char *sets[128];
+    static const struct { const char *n; u8 tint; u32 c; } tints[] = {
+        {"grass_block", T_GRASS}, {"short_grass", T_GRASS}, {"tall_grass", T_GRASS}, {"fern", T_GRASS}, {"large_fern", T_GRASS},
+        {"potted_fern", T_GRASS}, {"bush", T_GRASS}, {"sugar_cane", T_GRASS}, {"pink_petals", T_GRASS}, {"wildflowers", T_GRASS},
+        {"oak_leaves", T_FOLIAGE}, {"jungle_leaves", T_FOLIAGE}, {"acacia_leaves", T_FOLIAGE}, {"dark_oak_leaves", T_FOLIAGE},
+        {"mangrove_leaves", T_FOLIAGE}, {"vine", T_FOLIAGE}, {"leaf_litter", T_DRY}, {"water", T_WATER}, {"bubble_column", T_WATER},
+        {"water_cauldron", T_WATER}, {"spruce_leaves", T_CONST, 0x619961}, {"birch_leaves", T_CONST, 0x80a755}};
+    int ns = 0;
+    for (char *s = (char *)PROPSETS; *s; s = strchr(s, '\n') + 1) sets[ns++] = s;
+    for (const char *s = BLOCKS; *s; s = strchr(s, '\n') + 1) {
+        Blk *b = blk + nblk;
+        char fl[8], lt[8];
+        int set, def;
+        if (sscanf(s, "%47s %7s %7s %d %d", b->name, fl, lt, &set, &def) != 5) die("block table is damaged");
+        b->def = def;
+        for (char *f = fl; *f; f++) b->flags |= *f == 'a' ? F_AIR : *f == 'c' ? F_NOCOL : *f == 'r' ? F_REPL : *f == 'o' ? F_NOOCC : 0;
+        b->lk = *lt;
+        b->light = atoi(lt + (*lt == 'L'));
+        b->count = 1;
+        for (char *p = sets[set]; *p != '\n'; p += *p == ';') {
+            int v = 1;
+            b->prop[b->nprop] = p;
+            for (; *p != ';' && *p != '\n'; p++) v += *p == ',';
+            b->nval[b->nprop++] = v;
+            b->count *= v;
+        }
+        if (strstr(b->name, "leaves")) b->flags |= F_LEAF;
+        if (strstr(b->name, "glass") || strstr(b->name, "ice")) b->flags |= F_SELF;
+        if (!strcmp(b->name, "water") || !strcmp(b->name, "bubble_column")) b->flags |= F_WATER;
+        if (!strcmp(b->name, "lava")) b->flags |= F_LAVA;
+        for (int i = 0; i < LEN(tints); i++)
+            if (!strcmp(tints[i].n, b->name)) b->tint = tints[i].tint, b->color = tints[i].c;
+        b->first = nstates;
+        nstates += b->count;
+        u32 h = hash(b->name, strlen(b->name)) & 4095;
+        while (blk_hash[h]) h = (h + 1) & 4095;
+        blk_hash[h] = ++nblk;
+    }
+    state_blk = xalloc(nstates * sizeof *state_blk);
+    for (int i = 0; i < nblk; i++)
+        for (int k = 0; k < blk[i].count; k++) state_blk[blk[i].first + k] = i;
+#define ST(n) (block(n)->first + block(n)->def)
+    S_AIR = ST("air"), S_WATER = ST("water"), S_LAVA = ST("lava"), S_STONE = ST("stone"), S_DIRT = ST("dirt"), S_BEDROCK = ST("bedrock");
+}
+
+static int emission(int st) {
+    const Blk *b = blk + state_blk[st];
+    if (b->lk == 'L') return state_is(st, "lit", "true") ? b->light : 0;
+    if (b->lk != 'S') return b->light;
+    if (!strcmp(b->name, "light")) return state_val(b, st, prop_index(b, "level", 5));
+    if (!strncmp(b->name, "cave_vines", 10)) return state_is(st, "berries", "true") ? 14 : 0;
+    if (!strcmp(b->name, "glow_lichen")) return st == b->first + b->def ? 0 : 7;
+    if (!strcmp(b->name, "sea_pickle")) return state_is(st, "waterlogged", "true") ? 6 + 3 * state_val(b, st, prop_index(b, "pickles", 7)) : 0;
+    return 0;
+}
+
+typedef struct { u64 a, b; } Rng;
+
+static u64 rotl(u64 x, int k) { return x << k | x >> (64 - k); }
+
+static u64 rlong(Rng *r) {
+    u64 a = r->a, b = r->b, o = rotl(a + b, 17) + a;
+    b ^= a;
+    r->a = rotl(a, 49) ^ b ^ b << 21;
+    r->b = rotl(b, 28);
+    return o;
+}
+
+static Rng rfix(u64 a, u64 b) { return a | b ? (Rng){a, b} : (Rng){0x9e3779b97f4a7c15ull, 0x6a09e667f3bcc909ull}; }
+
+static u64 mix13(u64 x) {
+    x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ x >> 27) * 0x94d049bb133111ebull;
+    return x ^ x >> 31;
+}
+
+static Rng rseed(i64 s) {
+    u64 a = (u64)s ^ 0x6a09e667f3bcc909ull;
+    return rfix(mix13(a), mix13(a + 0x9e3779b97f4a7c15ull));
+}
+
+static Rng rfork(Rng *r) {
+    u64 a = rlong(r), b = rlong(r);
+    return (Rng){a, b};
+}
+
+static int rint_(Rng *r, u32 n) {
+    u64 m = (rlong(r) & 0xffffffff) * n;
+    if ((u32)m < n)
+        for (u32 t = -n % n; (u32)m < t;) m = (rlong(r) & 0xffffffff) * n;
+    return m >> 32;
+}
+
+static float rfloat(Rng *r) { return (rlong(r) >> 40) * 0x1p-24f; }
+static double rdouble(Rng *r) { return (rlong(r) >> 11) * 0x1p-53; }
+
+static i64 pos_seed(int x, int y, int z) {
+    u64 l = (i64)(int)(x * 3129871u) ^ (i64)z * 116129781ll ^ (i64)y;
+    return (i64)(l * l * 42317861u + l * 11) >> 16;
+}
+
+static Rng rat(Rng f, int x, int y, int z) { return rfix(pos_seed(x, y, z) ^ f.a, f.b); }
+
+static Rng rhash(Rng f, const char *s) {
+    u8 h[16];
+    u64 a = 0, b = 0;
+    EVP_Digest(s, strlen(s), h, nullptr, EVP_md5(), nullptr);
+    for (int i = 0; i < 8; i++) a = a << 8 | h[i], b = b << 8 | h[i + 8];
+    return rfix(a ^ f.a, b ^ f.b);
+}
+
+typedef struct {
+    double ox, oy, oz, freq, smear;
+    float amp;
+    u8 p[256];
+} Perlin;
+
+typedef struct {
+    int n;
+    Perlin *o;
+} Noise;
+
+typedef struct { int sx, sy, sz, x, y, z, tx, ty, tz; } Vol;
+
+static const float GRAD[16][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+                                  {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}, {1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1}};
+
+static void perlin_init(Perlin *p, Rng *r, double freq, float amp, double smear) {
+    p->ox = rdouble(r) * 256, p->oy = rdouble(r) * 256, p->oz = rdouble(r) * 256;
+    p->freq = freq, p->amp = amp, p->smear = smear;
+    for (int i = 0; i < 256; i++) p->p[i] = i;
+    for (int i = 0; i < 256; i++) {
+        int j = i + rint_(r, 256 - i);
+        u8 t = p->p[i];
+        p->p[i] = p->p[j], p->p[j] = t;
+    }
+}
+
+static double wrap(double v) { return v >= -0x1.fffffffffffffp23 && v < 0x1.fffffffffffffp23 ? v : v - floor(v / 0x1p25 + 0.5) * 0x1p25; }
+static float smooth(float t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+static float lerpf(float t, float a, float b) { return a + t * (b - a); }
+static float dot3(const float *g, float x, float y, float z) { return g[0] * x + g[1] * y + g[2] * z; }
+
+static double fudge(const Perlin *p, double y, double fy) {
+    double t = y >= 0 && y < fy ? y : fy;
+    return (int)floor(t / p->smear + (double)1e-7f) * p->smear;
+}
+
+static float perlin(const Perlin *p, double x, double y, double z) {
+    double X = wrap(x) + p->ox, Y = wrap(y) + p->oy, Z = wrap(z) + p->oz;
+    int ix = floor(X), iy = floor(Y), iz = floor(Z);
+    double dy = Y - iy;
+    float fx = X - ix, fy = p->smear ? dy - fudge(p, y, dy) : dy, fz = Z - iz;
+#define P(i) p->p[(i) & 255]
+#define G(i) GRAD[P(i) & 15]
+    int a = P(ix), b = P(ix + 1), aa = P(a + iy), ab = P(a + iy + 1), ba = P(b + iy), bb = P(b + iy + 1);
+    float g[8] = {dot3(G(aa + iz), fx, fy, fz), dot3(G(ba + iz), fx - 1, fy, fz), dot3(G(ab + iz), fx, fy - 1, fz), dot3(G(bb + iz), fx - 1, fy - 1, fz),
+                  dot3(G(aa + iz + 1), fx, fy, fz - 1), dot3(G(ba + iz + 1), fx - 1, fy, fz - 1), dot3(G(ab + iz + 1), fx, fy - 1, fz - 1), dot3(G(bb + iz + 1), fx - 1, fy - 1, fz - 1)};
+    float u = smooth(fx), v = smooth(dy), w = smooth(fz);
+    return lerpf(w, lerpf(v, lerpf(u, g[0], g[1]), lerpf(u, g[2], g[3])), lerpf(v, lerpf(u, g[4], g[5]), lerpf(u, g[6], g[7])));
+}
+
+static float noise(const Noise *n, double x, double y, double z) {
+    float s = 0;
+    for (const Perlin *p = n->o; p < n->o + n->n; p++) s += p->amp * perlin(p, x * p->freq, y * p->freq, z * p->freq);
+    return s;
+}
+
+static void noise_volume(const Noise *n, float *out, const Vol *v, double xz, double ys, float amp) {
+    for (const Perlin *p = n->o; p < n->o + n->n; p++) {
+        double fxz = xz * p->freq, fy = ys * p->freq;
+        float am = amp * p->amp, *o = out;
+        for (int i = 0; i < v->sx; i++) {
+            double X = wrap((v->x + i * v->tx) * fxz) + p->ox;
+            int ix = floor(X), a = P(ix), b = P(ix + 1);
+            float x = X - ix, u = smooth(x);
+            for (int k = 0; k < v->sz; k++) {
+                double Z = wrap((v->z + k * v->tz) * fxz) + p->oz;
+                int iz = floor(Z), last = INT32_MIN;
+                float z = Z - iz, w = smooth(z), c[8] = {}, g[8] = {};
+                for (int j = 0; j < v->sy; j++) {
+                    double yy = (v->y + j * v->ty) * fy, Y = wrap(yy) + p->oy;
+                    int iy = floor(Y);
+                    double dy = Y - iy;
+                    float t = smooth(dy), y = p->smear ? dy - fudge(p, yy, dy) : dy;
+                    if (iy != last) {
+                        int h[4] = {P(a + iy), P(b + iy), P(a + iy + 1), P(b + iy + 1)};
+                        for (int q = 0; q < 8; q++) {
+                            const float *gr = G(h[q & 3] + iz + (q >> 2));
+                            c[q] = gr[0] * (x - (q & 1)) + gr[2] * (z - (q >> 2));
+                            g[q] = gr[1];
+                        }
+                        last = iy;
+                    }
+                    float y1 = y - 1;
+                    *o++ += am * lerpf(w, lerpf(t, lerpf(u, c[0] + g[0] * y, c[1] + g[1] * y), lerpf(u, c[2] + g[2] * y1, c[3] + g[3] * y1)),
+                                       lerpf(t, lerpf(u, c[4] + g[4] * y, c[5] + g[5] * y), lerpf(u, c[6] + g[6] * y1, c[7] + g[7] * y1)));
+                }
+            }
+        }
+    }
+}
+
+enum { D_CONST, D_ADD, D_SUB, D_MUL, D_DIV, D_MIN, D_MAX, D_ABS, D_SQUARE, D_CUBE, D_HALFN, D_QUARTERN, D_NEG, D_SQUEEZE, D_CLAMP, D_CACHE, D_LERP, D_RANGE,
+       D_INTERVAL, D_NOISE, D_SHIFTED, D_SHIFTA, D_SHIFTB, D_GRAD, D_UPSCALE, D_SPLINE, D_TOP, D_BLENDED, D_SLICE };
+enum { AX = 1, AY = 2, AZ = 4 };
+
+typedef struct Spline {
+    int n, coord;
+    float k, *loc, *der;
+    struct Spline *val;
+} Spline;
+
+typedef struct Df {
+    u8 op, ax, axis;
+    int n, id;
+    float a, b, c;
+    int i0, i1, i2, cell[3];
+    double xz, ys;
+    struct Df *k[16];
+    float th[16];
+    Noise ns[3];
+    Spline *sp;
+} Df;
+
+typedef struct {
+    Vol v;
+    float *b;
+    size_t cap;
+    int px, py, pz;
+    float val;
+    bool has, hv;
+} Cache;
+
+typedef struct Rule {
+    u8 op;
+    bool neg, f1, f2;
+    int i0, i1, i2, slot;
+    double lo, hi;
+    Rng rng;
+    const Noise *ns;
+    Df *d[3];
+    struct Rule *kid, *next;
+    u64 biomes[2];
+} Rule;
+
+typedef struct Climate {
+    struct Climate *kid[20];
+    int n, biome, ord;
+    int lo[7], hi[7];
+} Climate;
+
+typedef struct {
+    char name[40];
+    float temp, rain;
+    u32 grass, foliage, water, dry, sky, fog;
+    u8 mod;
+} Biome;
+
+static struct {
+    Arena mem;
+    Rng rand;
+    u64 zoom;
+    int caches, slots, sea, nbiome, epoch;
+    struct { const char *k; Df *f; } dfs[128];
+    struct { const char *k; Noise n; } noises[128];
+    struct { const char *k; Rule *r; } rules[128];
+    int ndf, nnoise, nrule;
+    Df *density, *climate[6], *surface, *aq[5], *aqsurf;
+    Rule *material;
+    Climate *tree;
+    Biome biome[96];
+    u16 bands[192];
+    Noise clay, surf, surf2, pillar, roof, badsurf;
+    i64 seed;
+} W;
+
+static const Noise *get_noise(const char *id) {
+    id = bare(id);
+    for (int i = 0; i < W.nnoise; i++)
+        if (!strcmp(W.noises[i].k, id)) return &W.noises[i].n;
+    Arena a = nullptr;
+    J *j = jar_json(&a, "data/minecraft/worldgen/noise/%s.json", id);
+    if (!j) die("missing noise %s", id);
+    int base = jnum(j, "base_octave", 0), cnt = jnum(j, "octave_count", 1), n = 0;
+    double amp = jnum(j, "base_amplitude", 1), am[32], sum = 0, dev = 0;
+    J *m = jget(j, "amplitude_modifiers");
+    if (jget(j, "normalize")) die("noise %s uses unsupported normalization", id);
+    J *it = m ? m->kid : nullptr;
+    amp *= pow(0.5, -(cnt - 1)) / (pow(0.5, -cnt) - 1);
+    double f = pow(2, base);
+    char *full = fmt("minecraft:%s", id);
+    Rng r = rhash(W.rand, full), a1 = rfork(&r), a2 = rfork(&r);
+    free(full);
+    Noise *o = &W.noises[W.nnoise].n;
+    o->o = anew(&W.mem, sizeof(Perlin) * cnt * 2);
+    for (int i = 0; i < cnt; i++, f *= 2, amp *= 0.5) {
+        double mod = m ? it->n : 1;
+        if (it) it = it->next;
+        if (!mod) continue;
+        char s[24];
+        snprintf(s, sizeof s, "octave_%d", base + i);
+        Rng s1 = rhash(a1, s), s2 = rhash(a2, s);
+        am[n] = amp * mod;
+        perlin_init(o->o + n * 2, &s1, f, 0, 0);
+        perlin_init(o->o + n * 2 + 1, &s2, f * 1.0181268882175227, 0, 0);
+        sum += fabs(am[n]);
+        double d = 0.2702247831245211 * fabs(am[n++]);
+        dev += d * d;
+    }
+    dev = sqrt(dev);
+    double k = dev ? sum * 0.3333333333333333 / (dev * sqrt(2)) : 0;
+    for (int i = 0; i < n * 2; i++) o->o[i].amp = k * am[i / 2];
+    o->n = n * 2;
+    W.noises[W.nnoise].k = strcpy(anew(&W.mem, strlen(id) + 1), id);
+    afree(&a);
+    if (++W.nnoise == LEN(W.noises)) die("too many noises");
+    return o;
+}
+
+static Df *df_parse(const J *j);
+
+static Df *df_new(int op, int ax) {
+    Df *f = anew(&W.mem, sizeof *f);
+    *f = (Df){.op = op, .ax = ax};
+    return f;
+}
+
+static Df *df_named(const char *id) {
+    id = bare(id);
+    for (int i = 0; i < W.ndf; i++)
+        if (!strcmp(W.dfs[i].k, id)) return W.dfs[i].f;
+    J *j = jar_json(&W.mem, "data/minecraft/worldgen/density_function/%s.json", id);
+    if (!j) die("missing density function %s", id);
+    Df *f = df_parse(j);
+    W.dfs[W.ndf].k = strcpy(anew(&W.mem, strlen(id) + 1), id);
+    W.dfs[W.ndf].f = f;
+    if (++W.ndf == LEN(W.dfs)) die("too many density functions");
+    return f;
+}
+
+static int sp_coord(Df *f, const J *j) {
+    Df *c = df_parse(j);
+    for (int i = 0; i < f->n; i++)
+        if (f->k[i] == c) return i;
+    if (f->n == 8) die("spline has too many coordinates");
+    f->ax |= c->ax;
+    f->k[f->n] = c;
+    return f->n++;
+}
+
+static void sp_parse(Df *f, Spline *s, const J *j) {
+    *s = (Spline){.coord = -1};
+    if (j->t == 'n') {
+        s->k = j->n;
+        return;
+    }
+    s->coord = sp_coord(f, jget(j, "coordinate"));
+    const J *p = jget(j, "points")->kid;
+    for (const J *q = p; q; q = q->next) s->n++;
+    s->loc = anew(&W.mem, s->n * 4);
+    s->der = anew(&W.mem, s->n * 4);
+    s->val = anew(&W.mem, s->n * sizeof *s);
+    for (int i = 0; i < s->n; i++, p = p->next) {
+        s->loc[i] = jnum(p, "location", 0);
+        s->der[i] = jnum(p, "derivative", 0);
+        sp_parse(f, s->val + i, jget(p, "value"));
+    }
+}
+
+static Noise fbm(Rng *r, int oct, double smear, double amp) {
+    Noise n = {oct, anew(&W.mem, oct * sizeof(Perlin))};
+    amp /= pow(2, oct) - 1;
+    double f = 1;
+    for (int i = 0; i < oct; i++, f /= 2, amp *= 2) perlin_init(n.o + i, r, f, amp, smear * f);
+    return n;
+}
+
+static Df *df_parse(const J *j) {
+    static const struct { const char *n; u8 op; } ops[] = {
+        {"add", D_ADD}, {"sub", D_SUB}, {"mul", D_MUL}, {"div", D_DIV}, {"min", D_MIN}, {"max", D_MAX}, {"abs", D_ABS}, {"square", D_SQUARE},
+        {"cube", D_CUBE}, {"half_negative", D_HALFN}, {"quarter_negative", D_QUARTERN}, {"negate", D_NEG}, {"squeeze", D_SQUEEZE}, {"clamp", D_CLAMP},
+        {"cache", D_CACHE}, {"lerp", D_LERP}, {"range_choice", D_RANGE}, {"interval_select", D_INTERVAL}, {"noise", D_NOISE}, {"shift_a", D_SHIFTA},
+        {"shift_b", D_SHIFTB}, {"gradient", D_GRAD}, {"upscale", D_UPSCALE}, {"spline", D_SPLINE}, {"find_top_surface", D_TOP},
+        {"old_blended_noise", D_BLENDED}, {"slice", D_SLICE}};
+    if (!j) die("density function is damaged");
+    if (j->t == 's') return df_named(j->s);
+    Df *f = df_new(D_CONST, 0);
+    if (j->t == 'n') return f->a = j->n, f;
+    const char *t = bare(js(j, "type"));
+    if (!t) die("density function has no type");
+    if (!strcmp(t, "blend_density")) return df_parse(jget(j, "input"));
+    if (!strcmp(t, "blend_alpha")) return f->a = 1, f;
+    if (!strcmp(t, "blend_offset") || !strcmp(t, "beardifier")) return f;
+    int op = 0;
+    for (int i = 0; i < LEN(ops); i++)
+        if (!strcmp(ops[i].n, t)) op = ops[i].op;
+    if (!op) die("unsupported density function %s", t);
+    f->op = op;
+#define KID(s) (f->k[f->n++] = df_parse(jget(j, s)))
+    switch (op) {
+    case D_ADD ... D_MAX: KID("left"), KID("right"); break;
+    case D_CLAMP: f->a = jnum(j, "min", 0), f->b = jnum(j, "max", 0); [[fallthrough]];
+    case D_ABS ... D_SQUEEZE: KID("input"); break;
+    case D_CACHE: KID("input"), f->id = W.caches++; break;
+    case D_LERP: KID("alpha"), KID("first"), KID("second"); break;
+    case D_RANGE:
+        KID("input"), KID("when_in_range"), KID("when_out_of_range");
+        f->a = jnum(j, "min_inclusive", 0), f->b = jnum(j, "max_exclusive", 0);
+        break;
+    case D_INTERVAL: {
+        KID("input");
+        int n = 0;
+        for (J *q = jget(j, "functions")->kid; q; q = q->next) {
+            if (f->n == LEN(f->k)) die("interval_select is too large");
+            f->k[f->n++] = df_parse(q);
+        }
+        for (J *q = jget(j, "thresholds")->kid; q; q = q->next) f->th[n++] = q->n;
+        f->i0 = n;
+        break;
+    }
+    case D_NOISE:
+        f->ns[0] = *get_noise(js(j, "noise"));
+        f->xz = jnum(j, "xz_scale", 1), f->ys = jnum(j, "y_scale", 1);
+        f->ax = AX | AZ | (f->ys ? AY : 0);
+        if (jget(j, "shift_y")) die("unsupported noise shift_y");
+        if (jget(j, "shift_x")) f->op = D_SHIFTED, KID("shift_x"), KID("shift_z");
+        break;
+    case D_SHIFTA:
+    case D_SHIFTB: f->ns[0] = *get_noise(js(j, "noise")), f->ax = AX | AZ; break;
+    case D_GRAD: {
+        const char *ax = js(j, "axis");
+        if (jget(j, "tiling") || jget(j, "from_coordinate")->t != 'n') die("unsupported gradient");
+        f->axis = ax ? *ax - 'x' : 1;
+        f->ax = 1 << f->axis;
+        int a = jnum(j, "from_coordinate", 0), b = jnum(j, "to_coordinate", 0);
+        if (a == b) b = a + 1;
+        f->a = jnum(j, "from_value", 0);
+        f->b = ((float)jnum(j, "to_value", 0) - f->a) / (float)(b - a);
+        f->i0 = a, f->i1 = MIN(a, b), f->i2 = MAX(a, b);
+        break;
+    }
+    case D_UPSCALE:
+        KID("input");
+        for (int i = 0; i < 3; i++) {
+            J *q = jget(j, (char[]){'x' + i, 0});
+            if (!q || strcmp(js(q, "mode"), "interpolate_linear")) die("unsupported upscale mode");
+            f->cell[i] = jnum(q, "cell_size", 1);
+        }
+        break;
+    case D_SPLINE: f->sp = anew(&W.mem, sizeof *f->sp), sp_parse(f, f->sp, jget(j, "spline")); break;
+    case D_TOP: KID("density"), KID("upper_bound"), f->i0 = jnum(j, "lower_bound", 0), f->i1 = jnum(j, "cell_height", 1); break;
+    case D_BLENDED: {
+        Rng r = rhash(W.rand, "minecraft:terrain");
+        double yf = jnum(j, "y_factor", 1), sm = 684.412 * jnum(j, "y_scale", 1) * jnum(j, "smear_scale_multiplier", 1);
+        f->xz = 684.412 * jnum(j, "xz_scale", 1), f->ys = 684.412 * jnum(j, "y_scale", 1);
+        f->ns[0] = fbm(&r, 16, sm, 0.9999847412109375);
+        f->ns[1] = fbm(&r, 16, sm, 0.9999847412109375);
+        f->ns[2] = fbm(&r, 8, sm / yf, 12.75);
+        f->a = jnum(j, "xz_factor", 1), f->b = yf;
+        f->ax = AX | AY | AZ;
+        break;
+    }
+    case D_SLICE: KID("input"), f->axis = *js(j, "axis") - 'x', f->i0 = jnum(j, "coordinate", 0); break;
+    }
+    for (int i = 0; i < f->n; i++) f->ax |= f->k[i]->ax;
+    if (op == D_TOP) f->ax &= ~AY;
+    if (op == D_SLICE) f->ax &= ~(1 << f->axis);
+    return f;
+}
+
+enum { ARENA_FLOATS = 24 << 20, AQ = 8 * 40 * 8 };
+typedef struct {
+    float *mem, *p;
+    Cache *c;
+    int ncache, epoch;
+    const Climate *last;
+    struct { u64 stamp; float v; } slot[128];
+} Ctx;
+
+static _Thread_local Ctx T;
+static _Thread_local struct Gen *gen;
+
+static float *tmp(size_t n) {
+    float *r = T.p;
+    if ((T.p += n) > T.mem + ARENA_FLOATS) die("density arena is too small");
+    return r;
+}
+
+static float df_point(const Df *f, int x, int y, int z);
+static void df_volume(const Df *f, const Vol *v, float *o);
+
+static float sp_eval(const Spline *s, float *const *c, int i) {
+    if (s->coord < 0) return s->k;
+    float x = c[s->coord][i];
+    int n = s->n - 1, k = 1;
+    if (x <= s->loc[0]) return sp_eval(s->val, c, i) + (s->der[0] ? s->der[0] * (x - s->loc[0]) : 0);
+    if (x >= s->loc[n]) return sp_eval(s->val + n, c, i) + (s->der[n] ? s->der[n] * (x - s->loc[n]) : 0);
+    while (k < n && x >= s->loc[k]) k++;
+    float a = sp_eval(s->val + k - 1, c, i), b = sp_eval(s->val + k, c, i), w = s->loc[k] - s->loc[k - 1], d = b - a, t = (x - s->loc[k - 1]) / w;
+    return lerpf(t, a, b) + t * (1 - t) * lerpf(t, s->der[k - 1] * w - d, -s->der[k] * w + d);
+}
+
+static int top_surface(const Df *f, int x, int z, float up) {
+    int y = (int)floorf(up / (float)f->i1) * f->i1;
+    for (; y > f->i0; y -= f->i1)
+        if (df_point(f->k[0], x, y, z) > 0) return y;
+    return f->i0;
+}
+
+static float unary(const Df *f, float v) {
+    switch (f->op) {
+    case D_ABS: return fabsf(v);
+    case D_SQUARE: return v * v;
+    case D_CUBE: return v * v * v;
+    case D_HALFN: return v > 0 ? v : v * 0.5f;
+    case D_QUARTERN: return v > 0 ? v : v * 0.25f;
+    case D_NEG: return -v;
+    case D_CLAMP: return CLAMP(v, f->a, f->b);
+    }
+    v = CLAMP(v, -1.f, 1.f);
+    return v / 2 - v * v * v / 24;
+}
+
+static float binary(int op, float a, float b) {
+    switch (op) {
+    case D_ADD: return a + b;
+    case D_SUB: return a - b;
+    case D_MUL: return a * b;
+    case D_DIV: return a / b;
+    case D_MIN: return b < a ? b : a;
+    }
+    return b > a ? b : a;
+}
+
+static float gradient(const Df *f, int c) { return f->a + (float)(CLAMP(c, f->i1, f->i2) - f->i0) * f->b; }
+
+static int interval(const Df *f, float v) {
+    int i = 0;
+    while (i < f->i0 && v >= f->th[i]) i++;
+    return i + 1;
+}
+
+static float df_point(const Df *f, int x, int y, int z) {
+    float *save = T.p, r = 0;
+    switch (f->op) {
+    case D_CONST: return f->a;
+    case D_ADD ... D_MAX: return binary(f->op, df_point(f->k[0], x, y, z), df_point(f->k[1], x, y, z));
+    case D_ABS ... D_CLAMP: return unary(f, df_point(f->k[0], x, y, z));
+    case D_CACHE: {
+        Cache *c = T.c + f->id;
+        if (c->hv && c->px == x && c->py == y && c->pz == z) return c->val;
+        if (c->has) {
+            const Vol *v = &c->v;
+            int i = x - v->x, j = y - v->y, k = z - v->z;
+            if (i >= 0 && j >= 0 && k >= 0 && i < v->sx * v->tx && j < v->sy * v->ty && k < v->sz * v->tz && !(i % v->tx) && !(j % v->ty) && !(k % v->tz))
+                return c->b[j / v->ty + (k / v->tz + i / v->tx * v->sz) * v->sy];
+        }
+        r = df_point(f->k[0], x, y, z);
+        c->px = x, c->py = y, c->pz = z, c->val = r, c->hv = true;
+        return r;
+    }
+    case D_LERP:
+        r = df_point(f->k[0], x, y, z);
+        if (r == 0) return df_point(f->k[1], x, y, z);
+        if (r == 1) return df_point(f->k[2], x, y, z);
+        return lerpf(r, df_point(f->k[1], x, y, z), df_point(f->k[2], x, y, z));
+    case D_RANGE: r = df_point(f->k[0], x, y, z); return df_point(f->k[r >= f->a && r < f->b ? 1 : 2], x, y, z);
+    case D_INTERVAL: return df_point(f->k[interval(f, df_point(f->k[0], x, y, z))], x, y, z);
+    case D_NOISE: return noise(f->ns, x * f->xz, y * f->ys, z * f->xz);
+    case D_SHIFTED: return noise(f->ns, x * f->xz + (double)df_point(f->k[0], x, y, z), y * f->ys, z * f->xz + (double)df_point(f->k[1], x, y, z));
+    case D_SHIFTA: return noise(f->ns, x * 0.25, 0, z * 0.25) * 4;
+    case D_SHIFTB: return noise(f->ns, z * 0.25, x * 0.25, 0) * 4;
+    case D_GRAD: return gradient(f, f->axis == 0 ? x : f->axis == 1 ? y : z);
+    case D_UPSCALE: {
+        int c[3], q[3] = {x, y, z};
+        for (int i = 0; i < 3; i++) c[i] = ((q[i] % f->cell[i]) + f->cell[i]) % f->cell[i];
+        if (!c[0] && !c[1] && !c[2]) return df_point(f->k[0], x, y, z);
+        float b[8], w[3];
+        df_volume(f->k[0], &(Vol){2, 2, 2, x - c[0], y - c[1], z - c[2], f->cell[0], f->cell[1], f->cell[2]}, b);
+        for (int i = 0; i < 3; i++) w[i] = (float)c[i] / (float)f->cell[i];
+        for (int i = 0; i < 4; i++) b[i] = (1 - w[0]) * b[i] + w[0] * b[i + 4];
+        for (int i = 0; i < 2; i++) b[i] = (1 - w[2]) * b[i] + w[2] * b[i + 2];
+        return (1 - w[1]) * b[0] + w[1] * b[1];
+    }
+    case D_SPLINE: {
+        float v[8], *p[8];
+        for (int i = 0; i < f->n; i++) v[i] = df_point(f->k[i], x, y, z), p[i] = v + i;
+        return sp_eval(f->sp, p, 0);
+    }
+    case D_TOP: return top_surface(f, x, z, df_point(f->k[1], x, y, z));
+    case D_BLENDED:
+        r = noise(f->ns + 2, x * (f->xz / (double)f->a), y * (f->ys / (double)f->b), z * (f->xz / (double)f->a)) + 0.5f;
+        r = CLAMP(r, 0.f, 1.f);
+        if (r == 0) return noise(f->ns, x * f->xz, y * f->ys, z * f->xz);
+        if (r == 1) return noise(f->ns + 1, x * f->xz, y * f->ys, z * f->xz);
+        return lerpf(r, noise(f->ns, x * f->xz, y * f->ys, z * f->xz), noise(f->ns + 1, x * f->xz, y * f->ys, z * f->xz));
+    case D_SLICE: return df_point(f->k[0], f->axis == 0 ? f->i0 : x, f->axis == 1 ? f->i0 : y, f->axis == 2 ? f->i0 : z);
+    }
+    T.p = save;
+    return r;
+}
+
+typedef struct { int n, min, step, cells, off, size; bool flat; } Plan;
+
+static Plan plan(int min, int size, int step, int cell) {
+    if (size == 1) step = cell;
+    int hi = min + (size - 1) * step, m = ((min % cell) + cell) % cell;
+    if (!(step % cell) && !m) return (Plan){size, min, step, size, 0, 1, true};
+    if (step != 1 && size != 1) die("unsupported upscale volume");
+    int a = (min - m) / cell, b = (hi - ((hi % cell) + cell) % cell) / cell;
+    return (Plan){(hi % cell ? b + 1 : b) - a + 1, a * cell, cell, b - a + 1, a * cell - min, cell, false};
+}
+
+static void upscale(const Df *f, const Vol *v, float *o) {
+    Plan px = plan(v->x, v->sx, v->tx, f->cell[0]), py = plan(v->y, v->sy, v->ty, f->cell[1]), pz = plan(v->z, v->sz, v->tz, f->cell[2]);
+    if (px.flat && py.flat && pz.flat) return df_volume(f->k[0], v, o);
+    Vol s = {px.n, py.n, pz.n, px.min, py.min, pz.min, px.step, py.step, pz.step};
+    float *in = tmp((size_t)px.n * py.n * pz.n), *plane = tmp((size_t)py.n * pz.n), *row = tmp(py.n);
+    float iy = 1.f / (float)py.size, iz = 1.f / (float)pz.size;
+    df_volume(f->k[0], &s, in);
+    int ps = py.n * pz.n;
+    for (int x = 0; x < v->sx; x++) {
+        int c = (x - px.off) / px.size, r = (x - px.off) % px.size;
+        const float *a = in + c * ps, *b = in + MIN(c + 1, px.n - 1) * ps;
+        float t = (float)r / (float)px.size;
+        if (px.flat) memcpy(plane, a, ps * 4);
+        else for (int i = 0; i < ps; i++) plane[i] = (1 - t) * a[i] + t * b[i];
+        for (int z = 0; z < v->sz; z++) {
+            c = (z - pz.off) / pz.size, r = (z - pz.off) % pz.size;
+            a = plane + c * py.n, b = plane + MIN(c + 1, pz.n - 1) * py.n;
+            t = (float)r / (float)pz.size;
+            if (pz.flat) memcpy(row, a, py.n * 4);
+            else if (py.flat) for (int i = 0; i < py.n; i++) row[i] = a[i] + (b[i] - a[i]) * iz * (float)r;
+            else for (int i = 0; i < py.n; i++) row[i] = (1 - t) * a[i] + t * b[i];
+            if (py.flat) {
+                memcpy(o, row, v->sy * 4);
+                o += v->sy;
+            } else for (int j = 0; j < v->sy;) {
+                c = (j - py.off) / py.size, r = (j - py.off) % py.size;
+                float lo = row[c], d = (row[MIN(c + 1, py.n - 1)] - lo) * iy;
+                for (; r < py.size && j < v->sy; r++, j++) *o++ = lo + d * (float)r;
+            }
+        }
+    }
+}
+
+static void df_volume(const Df *f, const Vol *v, float *o) {
+    size_t n = (size_t)v->sx * v->sy * v->sz;
+    float *save = T.p;
+    if (f->op == D_CONST) {
+        for (size_t i = 0; i < n; i++) o[i] = f->a;
+        return;
+    }
+    if (v->sy > 1 && !(f->ax & AY)) {
+        Vol w = *v;
+        w.sy = 1;
+        float *t = tmp(n / v->sy);
+        df_volume(f, &w, t);
+        for (size_t i = 0; i < n; i += v->sy)
+            for (int j = 0; j < v->sy; j++) o[i + j] = t[i / v->sy];
+        T.p = save;
+        return;
+    }
+    switch (f->op) {
+    case D_ADD ... D_MAX: {
+        df_volume(f->k[0], v, o);
+        if (f->k[1]->op == D_CONST) {
+            for (size_t i = 0; i < n; i++) o[i] = binary(f->op, o[i], f->k[1]->a);
+            break;
+        }
+        float *t = tmp(n);
+        df_volume(f->k[1], v, t);
+        for (size_t i = 0; i < n; i++) o[i] = binary(f->op, o[i], t[i]);
+        break;
+    }
+    case D_ABS ... D_CLAMP:
+        df_volume(f->k[0], v, o);
+        for (size_t i = 0; i < n; i++) o[i] = unary(f, o[i]);
+        break;
+    case D_CACHE: {
+        Cache *c = T.c + f->id;
+        if (!c->has || memcmp(&c->v, v, sizeof *v)) {
+            if (c->cap < n) free(c->b), c->b = xalloc(n * 4), c->cap = n;
+            c->has = false;
+            df_volume(f->k[0], v, c->b);
+            c->v = *v, c->has = true;
+        }
+        memcpy(o, c->b, n * 4);
+        break;
+    }
+    case D_LERP: {
+        float *a = tmp(n), *b = tmp(n);
+        df_volume(f->k[0], v, o);
+        df_volume(f->k[1], v, a);
+        df_volume(f->k[2], v, b);
+        for (size_t i = 0; i < n; i++) o[i] = o[i] == 0 ? a[i] : o[i] == 1 ? b[i] : lerpf(o[i], a[i], b[i]);
+        break;
+    }
+    case D_RANGE:
+    case D_INTERVAL: {
+        float *t = tmp(n), *b[16] = {};
+        df_volume(f->k[0], v, t);
+        for (size_t i = 0; i < n; i++) {
+            int k = f->op == D_INTERVAL ? interval(f, t[i]) : t[i] >= f->a && t[i] < f->b ? 1 : 2;
+            if (!b[k]) df_volume(f->k[k], v, b[k] = tmp(n));
+            o[i] = b[k][i];
+        }
+        break;
+    }
+    case D_NOISE:
+        memset(o, 0, n * 4);
+        noise_volume(f->ns, o, v, f->xz, f->ys, 1);
+        break;
+    case D_SHIFTED: {
+        float *t = tmp(n);
+        df_volume(f->k[0], v, o);
+        df_volume(f->k[1], v, t);
+        for (int x = 0, i = 0; x < v->sx; x++)
+            for (int z = 0; z < v->sz; z++)
+                for (int y = 0; y < v->sy; y++, i++)
+                    o[i] = noise(f->ns, (v->x + x * v->tx) * f->xz + (double)o[i], (v->y + y * v->ty) * f->ys, (v->z + z * v->tz) * f->xz + (double)t[i]);
+        break;
+    }
+    case D_SHIFTA:
+        memset(o, 0, n * 4);
+        noise_volume(f->ns, o, v, 0.25, 0, 1);
+        for (size_t i = 0; i < n; i++) o[i] *= 4;
+        break;
+    case D_SHIFTB: {
+        float *t = tmp(n);
+        memset(t, 0, n * 4);
+        noise_volume(f->ns, t, &(Vol){v->sz, v->sx, 1, v->z, v->x, 0, v->tz, v->tx, 1}, 0.25, 0.25, 4);
+        for (int x = 0; x < v->sx; x++)
+            for (int z = 0; z < v->sz; z++) o[x * v->sz + z] = t[x + z * v->sx];
+        break;
+    }
+    case D_GRAD:
+        for (int x = 0, i = 0; x < v->sx; x++)
+            for (int z = 0; z < v->sz; z++)
+                for (int y = 0; y < v->sy; y++) o[i++] = gradient(f, f->axis == 0 ? v->x + x * v->tx : f->axis == 1 ? v->y + y * v->ty : v->z + z * v->tz);
+        break;
+    case D_UPSCALE: upscale(f, v, o); break;
+    case D_SPLINE: {
+        float *b[8];
+        for (int i = 0; i < f->n; i++) df_volume(f->k[i], v, b[i] = tmp(n));
+        for (size_t i = 0; i < n; i++) o[i] = sp_eval(f->sp, b, i);
+        break;
+    }
+    case D_TOP:
+        df_volume(f->k[1], v, o);
+        for (int x = 0, i = 0; x < v->sx; x++)
+            for (int z = 0; z < v->sz; z++, i++) o[i] = top_surface(f, v->x + x * v->tx, v->z + z * v->tz, o[i]);
+        break;
+    case D_BLENDED: {
+        float *a = tmp(n), *b = tmp(n);
+        memset(a, 0, n * 4), memset(b, 0, n * 4), memset(o, 0, n * 4);
+        noise_volume(f->ns + 2, o, v, f->xz / (double)f->a, f->ys / (double)f->b, 1);
+        noise_volume(f->ns, a, v, f->xz, f->ys, 1);
+        noise_volume(f->ns + 1, b, v, f->xz, f->ys, 1);
+        for (size_t i = 0; i < n; i++) {
+            float t = o[i] + 0.5f;
+            t = CLAMP(t, 0.f, 1.f);
+            o[i] = t == 0 ? a[i] : t == 1 ? b[i] : lerpf(t, a[i], b[i]);
+        }
+        break;
+    }
+    case D_SLICE:
+        for (int x = 0, i = 0; x < v->sx; x++)
+            for (int z = 0; z < v->sz; z++)
+                for (int y = 0; y < v->sy; y++) o[i++] = df_point(f, v->x + x * v->tx, v->y + y * v->ty, v->z + z * v->tz);
+        break;
+    }
+    T.p = save;
+}
+
+static u32 hexcol(const char *s, u32 d) { return s && *s == '#' ? strtoul(s + 1, nullptr, 16) & 0xffffff : d; }
+
+static int biome_id(const char *id) {
+    id = bare(id);
+    for (int i = 0; i < W.nbiome; i++)
+        if (!strcmp(W.biome[i].name, id)) return i;
+    Arena a = nullptr;
+    J *j = jar_json(&a, "data/minecraft/worldgen/biome/%s.json", id), *e = jget(j, "effects"), *at = jget(j, "attributes");
+    if (!j || W.nbiome == LEN(W.biome)) die("missing biome %s", id);
+    Biome *b = W.biome + W.nbiome;
+    snprintf(b->name, sizeof b->name, "%s", id);
+    b->temp = jnum(j, "temperature", 0.5), b->rain = jnum(j, "downfall", 0.5);
+    b->grass = hexcol(js(e, "grass_color"), ~0u), b->foliage = hexcol(js(e, "foliage_color"), ~0u), b->dry = hexcol(js(e, "dry_foliage_color"), ~0u);
+    b->water = hexcol(js(e, "water_color"), 0x3f76e4);
+    b->sky = hexcol(js(at, "minecraft:visual/sky_color"), 0x78a7ff), b->fog = hexcol(js(at, "minecraft:visual/fog_color"), 0xc0d8ff);
+    const char *m = js(e, "grass_color_modifier");
+    b->mod = !m ? 0 : *m == 's' ? 1 : 2;
+    afree(&a);
+    return W.nbiome++;
+}
+
+typedef struct { int a, b; } Span;
+static Span sp(float a, float b) { return (Span){(i64)(a * 10000.f), (i64)(b * 10000.f)}; }
+static Span sp2(Span a, Span b) { return (Span){a.a, b.b}; }
+
+static struct { Climate **v; int n; } leaves;
+
+static void leaf(Span t, Span h, Span c, Span e, Span w, float d, const char *biome) {
+    Climate *l = anew(&W.mem, sizeof *l);
+    Span q[7] = {t, h, c, e, sp(d, d), w, {0, 0}};
+    *l = (Climate){.biome = biome_id(biome)};
+    for (int i = 0; i < 7; i++) l->lo[i] = q[i].a, l->hi[i] = q[i].b;
+    leaves.v[leaves.n++] = l;
+}
+
+static void both(Span t, Span h, Span c, Span e, Span w, const char *b) { leaf(t, h, c, e, w, 0, b), leaf(t, h, c, e, w, 1, b); }
+
+static const char *const OCEANS[2][5] = {{"deep_frozen_ocean", "deep_cold_ocean", "deep_ocean", "deep_lukewarm_ocean", "warm_ocean"},
+                                         {"frozen_ocean", "cold_ocean", "ocean", "lukewarm_ocean", "warm_ocean"}};
+static const char *const MIDDLE[2][5][5] = {{{"snowy_plains", "snowy_plains", "snowy_plains", "snowy_taiga", "taiga"},
+                                             {"plains", "plains", "forest", "taiga", "old_growth_spruce_taiga"},
+                                             {"flower_forest", "plains", "forest", "birch_forest", "dark_forest"},
+                                             {"savanna", "savanna", "forest", "jungle", "jungle"},
+                                             {"desert", "desert", "desert", "desert", "desert"}},
+                                            {{"ice_spikes", nullptr, "snowy_taiga"},
+                                             {"dappled_forest", nullptr, nullptr, nullptr, "old_growth_pine_taiga"},
+                                             {"sunflower_plains", nullptr, nullptr, "old_growth_birch_forest"},
+                                             {nullptr, nullptr, "plains", "sparse_jungle", "bamboo_jungle"}}};
+static const char *const PLATEAU[2][5][5] = {{{"snowy_plains", "snowy_plains", "snowy_plains", "snowy_taiga", "snowy_taiga"},
+                                              {"meadow", "meadow", "forest", "taiga", "old_growth_spruce_taiga"},
+                                              {"meadow", "meadow", "meadow", "meadow", "pale_garden"},
+                                              {"savanna_plateau", "savanna_plateau", "forest", "forest", "jungle"},
+                                              {"badlands", "badlands", "badlands", "wooded_badlands", "wooded_badlands"}},
+                                             {{"ice_spikes"},
+                                              {"cherry_grove", nullptr, "meadow", "meadow", "old_growth_pine_taiga"},
+                                              {"cherry_grove", "cherry_grove", "forest", "birch_forest"},
+                                              {},
+                                              {"eroded_badlands", "eroded_badlands"}}};
+static const char *const SHATTERED[3][5] = {{"windswept_gravelly_hills", "windswept_gravelly_hills", "windswept_hills", "windswept_forest", "windswept_forest"},
+                                            {"windswept_gravelly_hills", "windswept_gravelly_hills", "windswept_hills", "windswept_forest", "windswept_forest"},
+                                            {"windswept_hills", "windswept_hills", "windswept_hills", "windswept_forest", "windswept_forest"}};
+
+static const char *middle(int t, int h, bool v) { return v && MIDDLE[1][t][h] ? MIDDLE[1][t][h] : MIDDLE[0][t][h]; }
+static const char *plateau(int t, int h, bool v) { return v && PLATEAU[1][t][h] ? PLATEAU[1][t][h] : PLATEAU[0][t][h]; }
+static const char *badlands(int h, bool v) { return h < 2 ? v ? "eroded_badlands" : "badlands" : h < 3 ? "badlands" : "wooded_badlands"; }
+static const char *hot(int t, int h, bool v) { return t == 4 ? badlands(h, v) : middle(t, h, v); }
+static const char *slope(int t, int h, bool v) { return t >= 3 ? plateau(t, h, v) : h <= 1 ? "snowy_slopes" : "grove"; }
+static const char *hot_cold(int t, int h, bool v) { return t ? hot(t, h, v) : slope(t, h, v); }
+static const char *peak(int t, int h, bool v) { return t <= 2 ? v ? "frozen_peaks" : "jagged_peaks" : t == 3 ? "stony_peaks" : badlands(h, v); }
+static const char *shattered(int t, int h, bool v) { return t < 3 ? SHATTERED[t][h] : middle(t, h, v); }
+static const char *savanna(int t, int h, bool v, const char *b) { return t > 1 && h < 4 && v ? "windswept_savanna" : b; }
+static const char *beach(int t) { return !t ? "snowy_beach" : t == 4 ? "desert" : "beach"; }
+static const char *coastal(int t, int h, bool v) { return savanna(t, h, v, v ? middle(t, h, v) : beach(t)); }
+
+static int climate_axis;
+static bool climate_abs;
+
+static int climate_cmp(const void *a, const void *b) {
+    const Climate *x = *(Climate *const *)a, *y = *(Climate *const *)b;
+    for (int i = 0; i < 7; i++) {
+        int k = (climate_axis + i) % 7, p = (x->lo[k] + x->hi[k]) / 2, q = (y->lo[k] + y->hi[k]) / 2;
+        if (climate_abs) p = abs(p), q = abs(q);
+        if (p != q) return p < q ? -1 : 1;
+    }
+    return x->ord - y->ord;
+}
+
+static int climate_sum(const void *a, const void *b) {
+    const Climate *x = *(Climate *const *)a, *y = *(Climate *const *)b;
+    i64 p = 0, q = 0;
+    for (int i = 0; i < 7; i++) p += abs((x->lo[i] + x->hi[i]) / 2), q += abs((y->lo[i] + y->hi[i]) / 2);
+    return p != q ? p < q ? -1 : 1 : x->ord - y->ord;
+}
+
+static void climate_sort(Climate **v, int n, int (*cmp)(const void *, const void *)) {
+    for (int i = 0; i < n; i++) v[i]->ord = i;
+    qsort(v, n, sizeof *v, cmp);
+}
+
+static Climate *climate_node(Climate **v, int n) {
+    Climate *c = anew(&W.mem, sizeof *c);
+    *c = (Climate){.n = n};
+    for (int k = 0; k < 7; k++) c->lo[k] = INT32_MAX, c->hi[k] = INT32_MIN;
+    for (int i = 0; i < n; i++) {
+        c->kid[i] = v[i];
+        for (int k = 0; k < 7; k++) c->lo[k] = MIN(c->lo[k], v[i]->lo[k]), c->hi[k] = MAX(c->hi[k], v[i]->hi[k]);
+    }
+    return c;
+}
+
+static Climate *climate_build(Climate **v, int n) {
+    if (n == 1) return v[0];
+    if (n <= 19) {
+        climate_sort(v, n, climate_sum);
+        return climate_node(v, n);
+    }
+    int size = pow(19, floor(log(n - 0.01) / log(19))), nb = (n + size - 1) / size, best = -1;
+    i64 low = INT64_MAX;
+    Climate **keep = xalloc(n * sizeof *keep);
+    climate_abs = false;
+    for (int ax = 0; ax < 7; ax++) {
+        climate_axis = ax;
+        climate_sort(v, n, climate_cmp);
+        i64 cost = 0;
+        for (int b = 0; b < nb; b++)
+            for (int k = 0; k < 7; k++) {
+                int lo = INT32_MAX, hi = INT32_MIN;
+                for (int i = b * size; i < MIN(n, (b + 1) * size); i++) lo = MIN(lo, v[i]->lo[k]), hi = MAX(hi, v[i]->hi[k]);
+                cost += hi - lo;
+            }
+        if (cost < low) low = cost, best = ax, memcpy(keep, v, n * sizeof *v);
+    }
+    Climate *box[20], **grp = xalloc(nb * sizeof *grp);
+    int *at = xalloc(nb * sizeof *at);
+    if (nb > LEN(box)) die("climate tree is too wide");
+    for (int b = 0; b < nb; b++) {
+        int m = MIN(size, n - b * size);
+        Climate *c = anew(&W.mem, sizeof *c);
+        *c = (Climate){.n = b};
+        for (int k = 0; k < 7; k++) {
+            c->lo[k] = INT32_MAX, c->hi[k] = INT32_MIN;
+            for (int i = 0; i < m; i++) c->lo[k] = MIN(c->lo[k], keep[b * size + i]->lo[k]), c->hi[k] = MAX(c->hi[k], keep[b * size + i]->hi[k]);
+        }
+        grp[b] = c;
+    }
+    climate_axis = best, climate_abs = true;
+    climate_sort(grp, nb, climate_cmp);
+    for (int b = 0; b < nb; b++) at[b] = grp[b]->n;
+    for (int b = 0; b < nb; b++) box[b] = climate_build(keep + at[b] * size, MIN(size, n - at[b] * size));
+    Climate *r = climate_node(box, nb);
+    free(keep), free(grp), free(at);
+    return r;
+}
+
+static i64 climate_dist(const Climate *c, const int *t) {
+    i64 s = 0;
+    for (int i = 0; i < 7; i++) {
+        i64 a = (i64)t[i] - c->hi[i], b = (i64)c->lo[i] - t[i], d = a + 1 > 0 ? a + 1 : MAX(b, 0);
+        s += d * d;
+    }
+    return s;
+}
+
+static const Climate *climate_find(const Climate *c, const int *t, const Climate *best) {
+    if (!c->n) return c;
+    i64 d = best ? climate_dist(best, t) : INT64_MAX;
+    for (int i = 0; i < c->n; i++) {
+        if (d <= climate_dist(c->kid[i], t)) continue;
+        const Climate *l = climate_find(c->kid[i], t, best);
+        i64 e = climate_dist(l, t);
+        if (d > e) d = e, best = l;
+    }
+    return best;
+}
+
+static void climate_init(void) {
+    const Span F = sp(-1, 1), T_[5] = {sp(-1, -.45f), sp(-.45f, -.15f), sp(-.15f, .2f), sp(.2f, .55f), sp(.55f, 1)},
+               H[5] = {sp(-1, -.35f), sp(-.35f, -.1f), sp(-.1f, .1f), sp(.1f, .3f), sp(.3f, 1)},
+               E[7] = {sp(-1, -.78f), sp(-.78f, -.375f), sp(-.375f, -.2225f), sp(-.2225f, .05f), sp(.05f, .45f), sp(.45f, .55f), sp(.55f, 1)},
+               deep = sp(-1.05f, -.455f), ocean = sp(-.455f, -.19f), coast = sp(-.19f, -.11f), inland = sp(-.11f, .55f), near = sp(-.11f, .03f),
+               mid = sp(.03f, .3f), far = sp(.3f, 1), cold = T_[0], warm = sp2(T_[1], T_[4]);
+    leaves.v = xalloc(20000 * sizeof *leaves.v), leaves.n = 0;
+    both(F, F, sp(-1.2f, -1.05f), F, F, "mushroom_fields");
+    for (int t = 0; t < 5; t++) both(T_[t], F, deep, F, F, OCEANS[0][t]), both(T_[t], F, ocean, F, F, OCEANS[1][t]);
+    static const struct { float a, b; char k; } slices[] = {
+        {-1, -.93333334f, 'm'}, {-.93333334f, -.7666667f, 'h'}, {-.7666667f, -.56666666f, 'p'}, {-.56666666f, -.4f, 'h'}, {-.4f, -.26666668f, 'm'},
+        {-.26666668f, -.05f, 'l'}, {-.05f, .05f, 'v'}, {.05f, .26666668f, 'l'}, {.26666668f, .4f, 'm'}, {.4f, .56666666f, 'h'},
+        {.56666666f, .7666667f, 'p'}, {.7666667f, .93333334f, 'h'}, {.93333334f, 1, 'm'}};
+    for (int s = 0; s < LEN(slices); s++) {
+        Span w = sp(slices[s].a, slices[s].b);
+        char k = slices[s].k;
+        bool v = w.b >= 0;
+        if (k == 'v') {
+            both(cold, F, coast, sp2(E[0], E[1]), w, v ? "frozen_river" : "stony_shore");
+            both(warm, F, coast, sp2(E[0], E[1]), w, v ? "river" : "stony_shore");
+            both(cold, F, near, sp2(E[0], E[1]), w, "frozen_river");
+            both(warm, F, near, sp2(E[0], E[1]), w, "river");
+            both(cold, F, sp2(coast, far), sp2(E[2], E[5]), w, "frozen_river");
+            both(warm, F, sp2(coast, far), sp2(E[2], E[5]), w, "river");
+            both(cold, F, coast, E[6], w, "frozen_river");
+            both(warm, F, coast, E[6], w, "river");
+            both(sp2(T_[1], T_[2]), F, sp2(inland, far), E[6], w, "swamp");
+            both(sp2(T_[3], T_[4]), F, sp2(inland, far), E[6], w, "mangrove_swamp");
+            both(cold, F, sp2(inland, far), E[6], w, "frozen_river");
+        }
+        if (k == 'm' || k == 'l') {
+            both(F, F, coast, sp2(E[0], E[2]), w, "stony_shore");
+            both(sp2(T_[1], T_[2]), F, sp2(near, far), E[6], w, "swamp");
+            both(sp2(T_[3], T_[4]), F, sp2(near, far), E[6], w, "mangrove_swamp");
+        }
+        for (int t = 0; t < 5; t++)
+            for (int h = 0; h < 5; h++) {
+                const char *m = middle(t, h, v), *ho = hot(t, h, v), *hc = hot_cold(t, h, v), *pl = plateau(t, h, v), *sh = shattered(t, h, v), *sl = slope(t, h, v), *pk = peak(t, h, v);
+#define A(c, e, b) both(T_[t], H[h], c, e, w, b)
+                if (k == 'p') {
+                    A(sp2(coast, far), E[0], pk), A(sp2(coast, near), E[1], hc), A(sp2(mid, far), E[1], pk), A(sp2(coast, near), sp2(E[2], E[3]), m);
+                    A(sp2(mid, far), E[2], pl), A(mid, E[3], ho), A(far, E[3], pl), A(sp2(coast, far), E[4], m);
+                    A(sp2(coast, near), E[5], savanna(t, h, v, sh)), A(sp2(mid, far), E[5], sh), A(sp2(coast, far), E[6], m);
+                } else if (k == 'h') {
+                    A(coast, sp2(E[0], E[1]), m), A(near, E[0], sl), A(sp2(mid, far), E[0], pk), A(near, E[1], hc), A(sp2(mid, far), E[1], sl);
+                    A(sp2(coast, near), sp2(E[2], E[3]), m), A(sp2(mid, far), E[2], pl), A(mid, E[3], ho), A(far, E[3], pl), A(sp2(coast, far), E[4], m);
+                    A(sp2(coast, near), E[5], savanna(t, h, v, m)), A(sp2(mid, far), E[5], sh), A(sp2(coast, far), E[6], m);
+                } else if (k == 'm') {
+                    A(sp2(near, far), E[0], sl), A(sp2(near, mid), E[1], hc), A(far, E[1], t ? pl : sl), A(near, E[2], m), A(mid, E[2], ho), A(far, E[2], pl);
+                    A(sp2(coast, near), E[3], m), A(sp2(mid, far), E[3], ho);
+                    if (!v) A(coast, E[4], beach(t)), A(sp2(near, far), E[4], m);
+                    else A(sp2(coast, far), E[4], m);
+                    A(coast, E[5], coastal(t, h, v)), A(near, E[5], savanna(t, h, v, m)), A(sp2(mid, far), E[5], sh), A(coast, E[6], v ? m : beach(t));
+                    if (!t) A(sp2(near, far), E[6], m);
+                } else if (k == 'l') {
+                    A(near, sp2(E[0], E[1]), ho), A(sp2(mid, far), sp2(E[0], E[1]), hc), A(near, sp2(E[2], E[3]), m), A(sp2(mid, far), sp2(E[2], E[3]), ho);
+                    A(coast, sp2(E[3], E[4]), beach(t)), A(sp2(near, far), E[4], m), A(coast, E[5], coastal(t, h, v)), A(near, E[5], savanna(t, h, v, m));
+                    A(sp2(mid, far), E[5], m), A(coast, E[6], beach(t));
+                    if (!t) A(sp2(near, far), E[6], m);
+                } else A(sp2(mid, far), sp2(E[0], E[1]), ho);
+            }
+    }
+    leaf(F, F, F, sp2(E[0], E[1]), F, 1.1f, "deep_dark");
+    W.tree = climate_build(leaves.v, leaves.n);
+    free(leaves.v);
+}
+
+enum { R_SEQ, R_COND, R_BLOCK, R_BANDS, R_VEIN, C_BIOME, C_NOISE, C_Y, C_HOLE, C_STEEP, C_GRAD, C_DEPTH, C_WATER, C_PRELIM };
+
+static int anchor(const J *j) {
+    if (jget(j, "above_bottom")) return MINY + jnum(j, "above_bottom", 0);
+    if (jget(j, "below_top")) return MINY + HEIGHT - 1 - jnum(j, "below_top", 0);
+    return jnum(j, "absolute", 0);
+}
+
+static Rng named_rng(const char *id) {
+    char *s = fmt("minecraft:%s", bare(id));
+    Rng r = rhash(W.rand, s);
+    free(s);
+    return rfork(&r);
+}
+
+static Rule *rule(const J *j, bool cond) {
+    if (!j) die("surface rule is damaged");
+    if (j->t == 's') {
+        const char *id = bare(j->s);
+        for (int i = 0; i < W.nrule; i++)
+            if (!strcmp(W.rules[i].k, id)) return W.rules[i].r;
+        Rule *r = rule(jar_json(&W.mem, cond ? "data/minecraft/worldgen/material_condition/%s.json" : "data/minecraft/worldgen/material_rule/%s.json", id), cond);
+        W.rules[W.nrule].k = strcpy(anew(&W.mem, strlen(id) + 1), id);
+        W.rules[W.nrule].r = r;
+        if (++W.nrule == LEN(W.rules)) die("too many surface rules");
+        return r;
+    }
+    const char *t = bare(js(j, "type"));
+    if (cond && !strcmp(t, "not")) {
+        Rule *r = anew(&W.mem, sizeof *r);
+        *r = *rule(jget(j, "invert"), true);
+        r->neg ^= true;
+        return r;
+    }
+    Rule *r = anew(&W.mem, sizeof *r);
+    *r = (Rule){.slot = -1};
+    if (!strcmp(t, "sequence")) {
+        Rule **q = &r->kid;
+        for (J *k = jget(j, "sequence")->kid; k; k = k->next, q = &(*q)->next) *q = memcpy(anew(&W.mem, sizeof *r), rule(k, false), sizeof *r), (*q)->next = nullptr;
+    } else if (!strcmp(t, "condition")) {
+        r->op = R_COND;
+        r->kid = memcpy(anew(&W.mem, sizeof *r), rule(jget(j, "if_true"), true), sizeof *r);
+        r->kid->next = rule(jget(j, "then_run"), false);
+    } else if (!strcmp(t, "block")) r->op = R_BLOCK, r->i0 = state_of(jget(j, "result_state"));
+    else if (!strcmp(t, "bandlands")) r->op = R_BANDS;
+    else if (!strcmp(t, "ore_vein")) {
+        r->op = R_VEIN;
+        r->i0 = state_of(jget(j, "ore_block")), r->i1 = state_of(jget(j, "raw_ore_block")), r->i2 = state_of(jget(j, "filler_block"));
+        r->lo = (float)jnum(j, "raw_ore_chance", 0);
+        r->d[0] = df_parse(jget(j, "density")), r->d[1] = df_parse(jget(j, "richness")), r->d[2] = df_parse(jget(j, "filler_gap"));
+        r->rng = named_rng("ore");
+        r->slot = W.slots++;
+    } else if (!strcmp(t, "biome")) {
+        J *b = jget(j, "biome_is");
+        r->op = C_BIOME;
+        for (J *k = b->t == '[' ? b->kid : b; k; k = b->t == '[' ? k->next : nullptr) {
+            if (*k->s == '#') die("unsupported biome tag %s", k->s);
+            int id = biome_id(k->s);
+            r->biomes[id >> 6] |= 1ull << (id & 63);
+        }
+    } else if (!strcmp(t, "noise_threshold")) {
+        r->op = C_NOISE, r->ns = get_noise(js(j, "noise")), r->f1 = jnum(j, "is_3d", 0);
+        r->lo = jnum(j, "min_threshold", 0), r->hi = jnum(j, "max_threshold", 0);
+        r->slot = W.slots++;
+    } else if (!strcmp(t, "y_above")) r->op = C_Y, r->i0 = anchor(jget(j, "anchor")), r->i1 = jnum(j, "surface_depth_multiplier", 0), r->f1 = jnum(j, "add_stone_depth", 0);
+    else if (!strcmp(t, "hole")) r->op = C_HOLE;
+    else if (!strcmp(t, "steep")) r->op = C_STEEP;
+    else if (!strcmp(t, "vertical_gradient"))
+        r->op = C_GRAD, r->i0 = anchor(jget(j, "true_at_and_below")), r->i1 = anchor(jget(j, "false_at_and_above")), r->rng = named_rng(js(j, "random_name"));
+    else if (!strcmp(t, "stone_depth"))
+        r->op = C_DEPTH, r->i0 = jnum(j, "offset", 0), r->f1 = jnum(j, "add_surface_depth", 0), r->i1 = jnum(j, "secondary_depth_range", 0), r->f2 = !strcmp(js(j, "surface_type"), "ceiling");
+    else if (!strcmp(t, "water")) r->op = C_WATER, r->i0 = jnum(j, "offset", 0), r->i1 = jnum(j, "surface_depth_multiplier", 0), r->f1 = jnum(j, "add_stone_depth", 0);
+    else if (!strcmp(t, "above_preliminary_surface")) r->op = C_PRELIM;
+    else die("unsupported surface rule %s", t);
+    if (r->slot >= LEN(T.slot)) die("too many surface noises");
+    return r;
+}
+
+static void bands_init(void) {
+    static const char *c[] = {"yellow_terracotta", "brown_terracotta", "red_terracotta"};
+    Rng r = rhash(W.rand, "minecraft:clay_bands");
+    for (int i = 0; i < 192; i++) W.bands[i] = ST("terracotta");
+    for (int i = 0; i < 192; i++)
+        if ((i += rint_(&r, 5) + 1) < 192) W.bands[i] = ST("orange_terracotta");
+    for (int k = 0; k < 3; k++)
+        for (int n = rint_(&r, 10) + 6; n--;) {
+            int w = (k == 1 ? 2 : 1) + rint_(&r, 3), s = rint_(&r, 192);
+            for (int i = 0; s + i < 192 && i < w; i++) W.bands[s + i] = ST(c[k]);
+        }
+    int n = rint_(&r, 7) + 9;
+    for (int i = 0, y = 0; i < n && y < 192; i++, y += rint_(&r, 16) + 4) {
+        W.bands[y] = ST("white_terracotta");
+        if (y > 1 && rlong(&r) & 1) W.bands[y - 1] = ST("light_gray_terracotta");
+        if (y < 191 && rlong(&r) & 1) W.bands[y + 1] = ST("light_gray_terracotta");
+    }
+}
+
+static float sines[65536];
+
+static void world_init(i64 seed) {
+    afree(&W.mem);
+    int epoch = W.epoch + 1;
+    memset(&W, 0, sizeof W);
+    W.epoch = epoch;
+    W.seed = seed;
+    for (int i = 0; i < 65536; i++) sines[i] = i & 32767 ? (float)sin(i / 10430.378350470453) : 0;
+    Rng r = rseed(seed);
+    W.rand = rfork(&r);
+    u8 h[32];
+    EVP_Digest(&seed, 8, h, nullptr, EVP_sha256(), nullptr);
+    memcpy(&W.zoom, h, 8);
+    climate_init();
+    J *s = jar_json(&W.mem, "data/minecraft/worldgen/noise_settings/%s.json", "overworld"), *n = jget(s, "noise_router"), *a = jget(s, "aquifers");
+    if (!s || !n || !a) die("world settings are missing from the client archive");
+    static const char *cl[] = {"temperature", "vegetation", "continents", "erosion", "depth", "ridges"};
+    for (int i = 0; i < 6; i++) W.climate[i] = df_parse(jget(n, cl[i]));
+    W.density = df_parse(jget(n, "final_density"));
+    W.surface = df_parse(jget(n, "chunk_surface_level"));
+    static const char *aq[] = {"barrier", "fluid_level_floodedness", "fluid_level_spread", "lava", "exclusion"};
+    for (int i = 0; i < 5; i++) W.aq[i] = df_parse(jget(a, aq[i]));
+    W.aqsurf = df_parse(jget(a, "surface_level"));
+    W.sea = jnum(s, "sea_level", 63);
+    W.clay = *get_noise("clay_bands_offset"), W.surf = *get_noise("surface"), W.surf2 = *get_noise("surface_secondary");
+    W.pillar = *get_noise("badlands_pillar"), W.roof = *get_noise("badlands_pillar_roof"), W.badsurf = *get_noise("badlands_surface");
+    bands_init();
+    W.material = rule(jget(s, "material_rule"), false);
+}
+
+typedef struct {
+    atomic_int refs;
+    int cx, cz, top;
+    u8 biome[256];
+    short height[256];
+    u16 b[];
+} Chunk;
+
+static void chunk_drop(Chunk *c) {
+    if (c && atomic_fetch_sub(&c->refs, 1) == 1) free(c);
+}
+
+static int at(const Chunk *c, int x, int y, int z) { return (unsigned)(y - MINY) < (unsigned)c->top ? c->b[(y - MINY) << 8 | z << 4 | x] : S_AIR; }
+
+typedef struct { int level; u16 fluid; } Status;
+
+typedef struct Gen {
+    int cx, cz, bx, bz;
+    u8 quart[6 * 6 * (HEIGHT / 4)];
+    double jit[6][6][HEIGHT / 4 + 2][3];
+    int gx, gy, gz, nx, ny, nz, skip;
+    int aqp[AQ][3];
+    bool aqh[AQ], aqs[AQ];
+    Status st[AQ];
+    Rng aqr;
+    float sl[256];
+    int x, z, gradx, gradz, depth, min, water, above, below, y, vh;
+    double second;
+    u64 xz, yy, s2;
+    float *vein[4][3];
+} Gen;
+
+static u64 lcg(u64 s, i64 a) { return s * (s * 6364136223846793005ull + 1442695040888963407ull) + a; }
+
+static void biomes_prepare(Gen *g) {
+    enum { QY = HEIGHT / 4 };
+    float *save = T.p, *b[6];
+    Vol v = {6, QY, 6, g->bx - 4, MINY, g->bz - 4, 4, 4, 4};
+    for (int i = 0; i < 6; i++) df_volume(W.climate[i], &v, b[i] = tmp(36 * QY));
+    for (int i = 0; i < 36 * QY; i++) {
+        int t[7] = {(int)(b[0][i] * 10000.f), (int)(b[1][i] * 10000.f), (int)(b[2][i] * 10000.f), (int)(b[3][i] * 10000.f), (int)(b[4][i] * 10000.f), (int)(b[5][i] * 10000.f), 0};
+        T.last = climate_find(W.tree, t, T.last);
+        g->quart[i] = T.last->biome;
+    }
+    for (int x = 0; x < 6; x++)
+        for (int z = 0; z < 6; z++)
+            for (int y = 0; y < QY + 2; y++) {
+                i64 q[3] = {(g->bx >> 2) - 1 + x, (MINY >> 2) - 1 + y, (g->bz >> 2) - 1 + z};
+                u64 s = W.zoom;
+                for (int k = 0; k < 6; k++) s = lcg(s, q[k % 3]);
+                for (int k = 0; k < 3; k++, s = lcg(s, W.zoom)) g->jit[x][z][y][k] = ((((i64)s >> 24) & 1023) / 1024.0 - 0.5) * 0.9;
+            }
+    T.p = save;
+}
+
+static int biome_at(const Gen *g, int x, int y, int z) {
+    y = CLAMP(y, MINY, MINY + HEIGHT - 1);
+    int p[3] = {x - 2, y - 2, z - 2}, q[3] = {(p[0] >> 2) - (g->bx >> 2) + 1, (p[1] >> 2) - (MINY >> 2) + 1, (p[2] >> 2) - (g->bz >> 2) + 1}, best = 0;
+    double low = INFINITY;
+    for (int i = 0; i < 8; i++) {
+        int o[3] = {i >> 2, i >> 1 & 1, i & 1};
+        const double *j = g->jit[q[0] + o[0]][q[2] + o[2]][q[1] + o[1]];
+        double s = 0;
+        for (int k = 2; k >= 0; k--) {
+            double d = (p[k] & 3) / 4.0 - o[k] + j[k];
+            s += d * d;
+        }
+        if (s < low) low = s, best = i;
+    }
+    int qy = CLAMP(q[1] + (best >> 1 & 1) - 1, 0, HEIGHT / 4 - 1);
+    return g->quart[qy + ((q[2] + (best & 1)) + (q[0] + (best >> 2)) * 6) * (HEIGHT / 4)];
+}
+
+static int fldiv(int a, int b) { return (a - ((a % b) + b) % b) / b; }
+static Status global_fluid(int y) { return y < MIN(-54, W.sea) ? (Status){-54, S_LAVA} : (Status){W.sea, S_WATER}; }
+static int fluid_at(Status s, int y) { return y < s.level ? s.fluid : S_AIR; }
+static double similar(int a, int b) { return 1 - (b - a) / 25.0; }
+static double mapd(double v, double a, double b, double c, double d) { return c + (v - a) / (b - a) * (d - c); }
+
+static void aquifer_init(Gen *g) {
+    float *save = T.p;
+    g->gx = (g->bx - 5) >> 4, g->gz = (g->bz - 5) >> 4, g->gy = fldiv(MINY + 1, 12) - 1;
+    int ex = ((g->bx + 10) >> 4) + 1, ez = ((g->bz + 10) >> 4) + 1, ey = fldiv(MINY + HEIGHT, 12) + 1;
+    g->nx = ex - g->gx + 1, g->nz = ez - g->gz + 1, g->ny = ey - g->gy + 1;
+    if (g->nx * g->ny * g->nz > AQ) die("aquifer grid is too large");
+    memset(g->aqh, 0, sizeof g->aqh), memset(g->aqs, 0, sizeof g->aqs);
+    int x0 = g->gx * 4, x1 = (ex * 16 + 9) >> 2, z0 = g->gz * 4, z1 = (ez * 16 + 9) >> 2, hi = INT32_MIN;
+    Vol v = {x1 - x0 + 1, 1, z1 - z0 + 1, x0 * 4, 0, z0 * 4, 4, 1, 4};
+    float *b = tmp(v.sx * v.sz);
+    df_volume(W.aqsurf, &v, b);
+    for (int i = 0; i < v.sx * v.sz; i++) hi = MAX(hi, (int)floorf(b[i]));
+    g->skip = (fldiv(hi + 8 + 12, 12) + 1) * 12 + 11 - 1;
+    T.p = save;
+}
+
+static Status aq_compute(int x, int y, int z) {
+    static const signed char off[13][2] = {{0, 0}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-3, 0}, {-2, 0}, {-1, 0}, {1, 0}, {-2, 1}, {-1, 1}, {0, 1}, {1, 1}};
+    Status gl = global_fluid(y);
+    int low = INT32_MAX;
+    bool flag = false;
+    for (int i = 0; i < 13; i++) {
+        int px = x + off[i][0] * 16, pz = z + off[i][1] * 16, raw = floorf(df_point(W.aqsurf, px & ~3, 0, pz & ~3)), s = raw + 8;
+        if (!i && y - 12 > s) return gl;
+        if (y + 12 > s || !i) {
+            Status f = global_fluid(s);
+            if (fluid_at(f, s) != S_AIR) {
+                if (!i) flag = true;
+                if (y + 12 > s) return f;
+            }
+        }
+        low = MIN(low, raw);
+    }
+    int lvl = -1000000;
+    double a = -1, b = -1;
+    if (!((double)df_point(W.aq[4], x, y, z) > 0)) {
+        double d = flag ? 1 + CLAMP((low + 8 - y) / 64.0, 0.0, 1.0) * -1 : 0, n = CLAMP((double)df_point(W.aq[1], x, y, z), -1.0, 1.0);
+        a = n - mapd(d, 1, 0, -0.8, 0.4), b = n - mapd(d, 1, 0, -0.3, 0.8);
+    }
+    if (b > 0) lvl = gl.level;
+    else if (a > 0) {
+        double n = (double)(df_point(W.aq[2], fldiv(x, 16), fldiv(y, 40), fldiv(z, 16)) * 10.f);
+        lvl = MIN(low, fldiv(y, 40) * 40 + 20 + (int)floor(n / 3) * 3);
+    }
+    u16 fl = gl.fluid;
+    if (lvl <= -10 && lvl != -1000000 && gl.fluid != S_LAVA && fabs((double)df_point(W.aq[3], fldiv(x, 64), fldiv(y, 40), fldiv(z, 64))) > 0.3) fl = S_LAVA;
+    return (Status){lvl, fl};
+}
+
+static Status aq_status(Gen *g, int i) {
+    if (!g->aqs[i]) g->st[i] = aq_compute(g->aqp[i][0], g->aqp[i][1], g->aqp[i][2]), g->aqs[i] = true;
+    return g->st[i];
+}
+
+static double pressure(int x, int y, int z, double *bar, Status a, Status b) {
+    int fa = fluid_at(a, y), fb = fluid_at(b, y);
+    if ((fa == S_LAVA && fb == S_WATER) || (fa == S_WATER && fb == S_LAVA)) return 2;
+    int d = abs(a.level - b.level);
+    if (!d) return 0;
+    double c = y + 0.5 - 0.5 * (a.level + b.level), e = d / 2.0 - fabs(c), p;
+    if (c > 0) p = e > 0 ? e / 1.5 : e / 2.5;
+    else p = 3 + e > 0 ? (3 + e) / 3 : (3 + e) / 10;
+    if (p < -2 || p > 2) return 2 * p;
+    if (isnan(*bar)) *bar = df_point(W.aq[0], x, y, z);
+    return 2 * (*bar + p);
+}
+
+enum { SOLID = 0xffff };
+
+static int substance(Gen *g, int x, int y, int z, double den) {
+    if (den > 0) return SOLID;
+    Status gl = global_fluid(y);
+    int gf = fluid_at(gl, y);
+    if (y > g->skip || gf == S_LAVA) return gf;
+    int bx = (x - 5) >> 4, by = fldiv(y + 1, 12), bz = (z - 5) >> 4, d[3] = {INT32_MAX, INT32_MAX, INT32_MAX}, id[3] = {};
+    for (int i = 0; i < 2; i++)
+        for (int j = -1; j < 2; j++)
+            for (int k = 0; k < 2; k++) {
+                int cx = bx + i, cy = by + j, cz = bz + k, n = ((cy - g->gy) * g->nz + cz - g->gz) * g->nx + cx - g->gx;
+                int *p = g->aqp[n];
+                if (!g->aqh[n]) {
+                    Rng r = rat(g->aqr, cx, cy, cz);
+                    p[0] = cx * 16 + rint_(&r, 10), p[1] = cy * 12 + rint_(&r, 9), p[2] = cz * 16 + rint_(&r, 10);
+                    g->aqh[n] = true;
+                }
+                int q = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y) + (p[2] - z) * (p[2] - z), s = 0;
+                while (s < 3 && d[s] < q) s++;
+                for (int m = 2; m > s; m--) d[m] = d[m - 1], id[m] = id[m - 1];
+                if (s < 3) d[s] = q, id[s] = n;
+            }
+    Status a = aq_status(g, id[0]);
+    double s1 = similar(d[0], d[1]), bar = NAN;
+    int fl = fluid_at(a, y);
+    if (s1 <= 0 || (fl == S_WATER && fluid_at(global_fluid(y - 1), y - 1) == S_LAVA)) return fl;
+    Status b = aq_status(g, id[1]);
+    if (den + s1 * pressure(x, y, z, &bar, a, b) > 0) return SOLID;
+    Status c = aq_status(g, id[2]);
+    double s2 = similar(d[0], d[2]), s3 = similar(d[1], d[2]);
+    if (s2 > 0 && den + s1 * s2 * pressure(x, y, z, &bar, a, c) > 0) return SOLID;
+    if (s3 > 0 && den + s1 * s3 * pressure(x, y, z, &bar, b, c) > 0) return SOLID;
+    return fl;
+}
+
+static float vein(Gen *g, const Rule *r, int k, float **buf) {
+    if (!*buf) {
+        Vol v = {16, g->vh, 16, g->bx, MINY, g->bz, 1, 1, 1};
+        *buf = tmp(256 * g->vh);
+        df_volume(r->d[k], &v, *buf);
+    }
+    return (*buf)[g->y - MINY + ((g->z & 15) + (g->x & 15) * 16) * g->vh];
+}
+
+static bool holds(Gen *g, const Rule *r) {
+    bool v = false;
+    switch (r->op) {
+    case C_BIOME: {
+        int b = biome_at(g, g->x, g->y, g->z);
+        v = r->biomes[b >> 6] >> (b & 63) & 1;
+        break;
+    }
+    case C_NOISE: {
+        u64 st = r->f1 ? g->yy : g->xz;
+        if (T.slot[r->slot].stamp != st) T.slot[r->slot].stamp = st, T.slot[r->slot].v = noise(r->ns, g->x, r->f1 ? g->y : 0, g->z);
+        double n = T.slot[r->slot].v;
+        v = n >= r->lo && n <= r->hi;
+        break;
+    }
+    case C_Y: v = g->y + (r->f1 ? g->above : 0) >= r->i0 + g->depth * r->i1; break;
+    case C_HOLE: v = g->depth <= 0; break;
+    case C_STEEP: v = g->gradx <= -4 || g->gradz >= 4; break;
+    case C_GRAD:
+        if (g->y <= r->i0) v = true;
+        else if (g->y < r->i1) {
+            Rng q = rat(r->rng, g->x, g->y, g->z);
+            v = (double)rfloat(&q) < mapd(g->y, r->i0, r->i1, 1, 0);
+        }
+        break;
+    case C_DEPTH: {
+        int s = 0;
+        if (r->i1) {
+            if (g->s2 != g->xz) g->s2 = g->xz, g->second = noise(&W.surf2, g->x, 0, g->z);
+            s = mapd(g->second, -1, 1, 0, r->i1);
+        }
+        v = (r->f2 ? g->below : g->above) <= 1 + r->i0 + (r->f1 ? g->depth : 0) + s;
+        break;
+    }
+    case C_WATER: v = g->water == INT32_MIN || g->y + (r->f1 ? g->above : 0) >= g->water + r->i0 + g->depth * r->i1; break;
+    case C_PRELIM: v = g->y >= g->min; break;
+    }
+    return v != r->neg;
+}
+
+static int apply(Gen *g, const Rule *r) {
+    switch (r->op) {
+    case R_SEQ:
+        for (const Rule *k = r->kid; k; k = k->next) {
+            int s = apply(g, k);
+            if (s >= 0) return s;
+        }
+        return -1;
+    case R_COND: return holds(g, r->kid) ? apply(g, r->kid->next) : -1;
+    case R_BLOCK: return r->i0;
+    case R_BANDS: return W.bands[(g->y + (int)floorf(noise(&W.clay, g->x, 0, g->z) * 4 + 0.5f) + 192) % 192];
+    case R_VEIN: {
+        float **b = g->vein[r->slot & 3], d = vein(g, r, 0, b);
+        if (d <= 0) return -1;
+        Rng q = rat(r->rng, g->x, g->y, g->z);
+        if (rfloat(&q) > d) return -1;
+        if (rfloat(&q) < vein(g, r, 1, b + 1) && df_point(r->d[2], g->x, g->y, g->z) < 0) return rfloat(&q) < (float)r->lo ? r->i1 : r->i0;
+        return r->i2;
+    }
+    }
+    return -1;
+}
+
+static void badlands_pillar(u16 *col, int *top, int x, int z) {
+    double h = MIN(fabs((double)noise(&W.badsurf, x, 0, z) * 8.25), (double)(noise(&W.pillar, x * 0.2, 0, z * 0.2) * 15.f));
+    if (h <= 0) return;
+    double r = fabs((double)noise(&W.roof, x * 0.75, 0, z * 0.75) * 1.5), t = 64 + MIN(h * h * 2.5, ceil(r * 50) + 24);
+    int hi = MIN((int)floor(t), MINY + HEIGHT - 1) - MINY;
+    if (*top + 1 > hi) return;
+    for (int y = hi; y >= 0 && col[y] != SOLID; y--)
+        if (col[y] == S_WATER) return;
+    for (int y = hi; y >= 0 && col[y] == S_AIR; y--) col[y] = SOLID;
+    *top = hi;
+}
+
+static float msin(double x) { return x < 0 ? -sines[(i64)(-x * 10430.378350470453 + 0.5) & 65535] : sines[(i64)(x * 10430.378350470453 + 0.5) & 65535]; }
+static float mcos(double x) { return sines[(i64)(fabs(x) * 10430.378350470453 + 16384 + 0.5) & 65535]; }
+
+static u64 jseed(i64 s) { return (s ^ 0x5DEECE66Dull) & 0xffffffffffffull; }
+
+static int jnext(u64 *s, int bits) {
+    *s = (*s * 0x5DEECE66Dull + 11) & 0xffffffffffffull;
+    return (int)(u32)(*s >> (48 - bits));
+}
+
+static int jint(u64 *s, int n) {
+    if (!(n & (n - 1))) return (i64)n * jnext(s, 31) >> 31;
+    for (;;) {
+        int v = jnext(s, 31), r = v % n;
+        if ((i64)v - r + n - 1 <= INT32_MAX) return r;
+    }
+}
+
+static i64 jlong(u64 *s) {
+    u64 hi = (u64)(i64)jnext(s, 32) << 32;
+    return hi + (u64)(i64)jnext(s, 32);
+}
+
+static float jfloat(u64 *s) { return jnext(s, 24) * 0x1p-24f; }
+static float jrange(u64 *s, float lo, float hi) { return jfloat(s) * (hi - lo) + lo; }
+
+static float jtrapezoid(u64 *s, float max, float flat) {
+    float side = (max - flat) / 2, a = jfloat(s) * (max - side);
+    return a + jfloat(s) * side;
+}
+
+typedef struct { int bx, bz; double floor; const float *width; u64 *mask; } Carve;
+
+static void ellipsoid(const Carve *c, double x, double y, double z, double h, double v) {
+    if (fabs(x - c->bx - 8) > 16 + h * 2 || fabs(z - c->bz - 8) > 16 + h * 2) return;
+    int x0 = MAX((int)floor(x - h) - c->bx - 1, 0), x1 = MIN((int)floor(x + h) - c->bx, 15), z0 = MAX((int)floor(z - h) - c->bz - 1, 0), z1 = MIN((int)floor(z + h) - c->bz, 15);
+    int lo = MAX((int)floor(y - v) - 1, MINY + 1), hi = MIN((int)floor(y + v) + 1, MINY + HEIGHT - 8);
+    for (int i = x0; i <= x1; i++)
+        for (int k = z0; k <= z1; k++) {
+            double dx = (c->bx + i + 0.5 - x) / h, dz = (c->bz + k + 0.5 - z) / h, r = dx * dx + dz * dz;
+            if (r >= 1) continue;
+            for (int j = hi; j > lo; j--) {
+                double dy = (j - 0.5 - y) / v;
+                if (c->width ? r * c->width[j - MINY - 1] + dy * dy / 6 < 1 : dy > c->floor && r + dy * dy < 1) c->mask[(i * 16 + k) * 6 + ((j - MINY) >> 6)] |= 1ull << ((j - MINY) & 63);
+            }
+        }
+}
+
+static bool in_reach(const Carve *c, double x, double z, int left, float r) {
+    double dx = x - c->bx - 8, dz = z - c->bz - 8, far = r + 2.f + 16.f;
+    return dx * dx + dz * dz - (double)left * left <= far * far;
+}
+
+static void tunnel(const Carve *c, i64 seed, double x, double y, double z, double h, double v, float r, float yaw, float pitch, int i, int end) {
+    u64 q = jseed(seed);
+    int fork = jint(&q, end / 2) + end / 4;
+    bool steep = !jint(&q, 6);
+    float dyaw = 0, dpitch = 0;
+    for (; i < end; i++) {
+        double size = 1.5 + (double)(msin((float)M_PI * (float)i / (float)end) * r);
+        float flat = mcos(pitch), a, b;
+        x += mcos(yaw) * flat, y += msin(pitch), z += msin(yaw) * flat;
+        pitch = pitch * (steep ? 0.92f : 0.7f) + dpitch * 0.1f, yaw += dyaw * 0.1f;
+        dpitch *= 0.9f, dyaw *= 0.75f;
+        a = jfloat(&q), b = jfloat(&q), dpitch += (a - b) * jfloat(&q) * 2;
+        a = jfloat(&q), b = jfloat(&q), dyaw += (a - b) * jfloat(&q) * 4;
+        if (i == fork && r > 1) {
+            for (int k = -1; k < 2; k += 2) {
+                i64 sub = jlong(&q);
+                tunnel(c, sub, x, y, z, h, v, jfloat(&q) * 0.5f + 0.5f, yaw + k * (float)M_PI_2, pitch / 3, i, end);
+            }
+            return;
+        }
+        if (!jint(&q, 4)) continue;
+        if (!in_reach(c, x, z, end - i, r)) return;
+        ellipsoid(c, x, y, z, size * h, size * v);
+    }
+}
+
+static void caves(Carve *c, u64 *q, int bx, int bz, int max) {
+    int n = jint(q, 15);
+    n = jint(q, jint(q, n + 1) + 1);
+    while (n--) {
+        double x = bx + jint(q, 16), y = jint(q, max + 57) - 56, z = bz + jint(q, 16), h = jrange(q, 0.7f, 1.4f), v = jrange(q, 0.8f, 1.3f);
+        int tunnels = 1;
+        c->floor = jrange(q, -1, -0.4f);
+        if (!jint(q, 4)) {
+            double flat = jrange(q, 0.1f, 0.9f), size = 1.5 + (double)(msin((float)M_PI_2) * (1 + jfloat(q) * 6));
+            ellipsoid(c, x + 1, y, z, size, size * flat);
+            tunnels += jint(q, 4);
+        }
+        while (tunnels--) {
+            float yaw = jfloat(q) * (float)(2 * M_PI), pitch = (jfloat(q) - 0.5f) / 4, r = jtrapezoid(q, 3, 1);
+            if (!jint(q, 10)) {
+                float a = jfloat(q);
+                r *= a * jfloat(q) * 3 + 1;
+            }
+            int end = 112 - jint(q, 28);
+            tunnel(c, jlong(q), x, y, z, h, v, r, yaw, pitch, 0, end);
+        }
+    }
+}
+
+static void canyon(Carve *c, u64 *q, int bx, int bz) {
+    double x = bx + jint(q, 16), y = jint(q, 58) + 10, z = bz + jint(q, 16);
+    float yaw = jfloat(q) * (float)(2 * M_PI), pitch = jrange(q, -0.125f, 0.125f), r = jtrapezoid(q, 6, 2), dyaw = 0, dpitch = 0, width[HEIGHT], w = 1;
+    int end = 112.f * jrange(q, 0.75f, 1);
+    u64 s = jseed(jlong(q));
+    for (int i = 0; i < HEIGHT; i++) {
+        if (!i || !jint(&s, 3)) w = jfloat(&s), w = 1 + w * jfloat(&s);
+        width[i] = w * w;
+    }
+    c->width = width;
+    for (int i = 0; i < end; i++) {
+        double h = 1.5 + (double)(msin((float)i * (float)M_PI / (float)end) * r), v = h * 3;
+        h *= jrange(&s, 0.75f, 1), v *= jrange(&s, 0.75f, 1);
+        float flat = mcos(pitch), a, b;
+        x += mcos(yaw) * flat, y += msin(pitch), z += msin(yaw) * flat;
+        pitch = pitch * 0.7f + dpitch * 0.05f, yaw += dyaw * 0.05f;
+        dpitch *= 0.8f, dyaw *= 0.5f;
+        a = jfloat(&s), b = jfloat(&s), dpitch += (a - b) * jfloat(&s) * 2;
+        a = jfloat(&s), b = jfloat(&s), dyaw += (a - b) * jfloat(&s) * 4;
+        if (!jint(&s, 4)) continue;
+        if (!in_reach(c, x, z, end - i, r)) break;
+        ellipsoid(c, x, y, z, h, v);
+    }
+    c->width = nullptr;
+}
+
+static void carve(int cx, int cz, u64 *mask) {
+    static const float chance[] = {0.15f, 0.07f, 0.01f};
+    Carve c = {cx * 16, cz * 16, 0, nullptr, mask};
+    memset(mask, 0, 256 * 6 * sizeof *mask);
+    for (int i = 0; i < 3; i++) {
+        i64 seed = (u64)W.seed + i;
+        u64 q = jseed(seed), a = jlong(&q), b = jlong(&q);
+        for (int x = cx - 8; x <= cx + 8; x++)
+            for (int z = cz - 8; z <= cz + 8; z++) {
+                q = jseed((u64)(i64)x * a ^ (u64)(i64)z * b ^ (u64)seed);
+                if (jfloat(&q) > chance[i]) continue;
+                if (i < 2) caves(&c, &q, x * 16, z * 16, i ? 47 : 180);
+                else canyon(&c, &q, x * 16, z * 16);
+            }
+    }
+}
+
+static Chunk *generate(int cx, int cz) {
+    static _Thread_local u64 stamp;
+    if (!T.mem) {
+        T.mem = mmap(nullptr, ARENA_FLOATS * 4ul, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (T.mem == MAP_FAILED) die("out of memory");
+        T.p = T.mem;
+        gen = xalloc(sizeof *gen);
+    }
+    if (T.epoch != W.epoch) {
+        for (int i = 0; i < T.ncache; i++) free(T.c[i].b);
+        free(T.c);
+        T.c = xalloc(W.caches * sizeof *T.c), T.ncache = W.caches, T.epoch = W.epoch, T.last = nullptr;
+    }
+    Gen *g = gen;
+    float *save = T.p, *den = tmp(CELLS);
+    g->cx = cx, g->cz = cz, g->bx = cx * 16, g->bz = cz * 16;
+    g->aqr = named_rng("aquifer");
+    memset(g->vein, 0, sizeof g->vein);
+    biomes_prepare(g);
+    aquifer_init(g);
+    Vol v = {16, HEIGHT, 16, g->bx, MINY, g->bz, 1, 1, 1};
+    df_volume(W.density, &v, den);
+    df_volume(W.surface, &(Vol){16, 1, 16, g->bx, 0, g->bz, 1, 1, 1}, g->sl);
+    u16 *raw = (u16 *)tmp(CELLS / 2);
+    u64 *mask = (u64 *)tmp(256 * 6 * 2);
+    carve(cx, cz, mask);
+    int top[256], hi = 0;
+    for (int x = 0; x < 16; x++)
+        for (int z = 0; z < 16; z++) {
+            int i = x * 16 + z, t = -1;
+            u16 *col = raw + i * HEIGHT;
+            for (int y = HEIGHT - 1; y >= 0; y--) {
+                col[y] = substance(g, g->bx + x, MINY + y, g->bz + z, den[i * HEIGHT + y]);
+                if (t < 0 && col[y] != S_AIR) t = y;
+            }
+            top[i] = t, hi = MAX(hi, t);
+        }
+    g->vh = hi + 1;
+    int cap = MIN(HEIGHT, MAX(hi, 192) + 1);
+    Chunk *c = xalloc(sizeof *c + cap * 512ul);
+    atomic_init(&c->refs, 1);
+    c->cx = cx, c->cz = cz;
+    for (int i = 0; i < cap * 256; i++) c->b[i] = S_AIR;
+#define TOP(a, b) top[MIN(MAX(a, 0), 15) * 16 + MIN(MAX(b, 0), 15)]
+    for (int x = 0; x < 16; x++)
+        for (int z = 0; z < 16; z++) {
+            int i = x * 16 + z, t = top[i];
+            u16 *col = raw + i * HEIGHT;
+            g->x = g->bx + x, g->z = g->bz + z;
+            g->xz = ++stamp, g->yy = ++stamp;
+            int bio = biome_at(g, g->x, MINY + t + 1, g->z);
+            c->biome[z << 4 | x] = bio;
+            g->gradx = TOP(x + 1, z) - TOP(x - 1, z), g->gradz = TOP(x, z + 1) - TOP(x, z - 1);
+            if (!strcmp(W.biome[bio].name, "eroded_badlands")) badlands_pillar(col, &t, g->x, g->z);
+            Rng r = rat(W.rand, g->x, 0, g->z);
+            g->depth = (double)noise(&W.surf, g->x, 0, g->z) * 2.75 + 3 + rdouble(&r) * 0.25;
+            g->min = (int)floorf(g->sl[i]) + g->depth - 8;
+            c->height[z << 4 | x] = t;
+            c->top = MAX(c->top, t + 1);
+            int above = 0, water = INT32_MIN, ceil_ = INT32_MAX;
+            bool open = false;
+            for (int y = t; y >= 0; y--) {
+                u16 *o = c->b + (y << 8 | z << 4 | x);
+                bool cut = mask[i * 6 + (y >> 6)] >> (y & 63) & 1;
+                if (col[y] == S_AIR) {
+                    above = 0, water = INT32_MIN, open &= cut;
+                    continue;
+                }
+                if (col[y] != SOLID) {
+                    if (water == INT32_MIN) water = MINY + y + 1;
+                    *o = col[y], open &= cut;
+                    continue;
+                }
+                if (ceil_ >= y) {
+                    ceil_ = y;
+                    while (ceil_ > 0 && col[ceil_ - 1] == SOLID) ceil_--;
+                    if (!ceil_) ceil_ = -(1 << 15);
+                }
+                g->yy = ++stamp;
+                g->above = ++above, g->below = y - ceil_ + 1, g->water = water, g->y = MINY + y;
+                int s = apply(g, W.material);
+                if (cut && s != S_BEDROCK) {
+                    int f = substance(g, g->x, g->y, g->z, 0);
+                    if (f != SOLID) {
+                        open |= above == 1, *o = f;
+                        continue;
+                    }
+                }
+                if (open && s == S_DIRT) g->yy = ++stamp, g->above = 1, s = apply(g, W.material);
+                open = false;
+                if (s >= 0) *o = s;
+            }
+            while (t > 0 && c->b[t << 8 | z << 4 | x] == S_AIR) t--;
+            c->height[z << 4 | x] = t;
+        }
+    T.p = save;
+    return c;
+}
+
+enum { TEX = 32, MIPS = 6, GLYPH = 2, SUN = GLYPH + 256, CLOUD = SUN + 9, BLOCKTEX = CLOUD + 64, MAXTEX = 2048 };
+enum { DOWN, UP, NORTH, SOUTH, WEST, EAST };
+
+static const signed char FACING[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+static const float SHADE[6] = {.5f, 1, .8f, .8f, .6f, .6f};
+
+typedef struct { u16 x, y, z, light; u32 tex, color; } Vtx;
+
+typedef struct {
+    float p[4][3], uv[4][2];
+    u16 layer;
+    u8 dir, cull, shade, light;
+    bool tint, ao, trans;
+} Quad;
+
+typedef struct {
+    int n, nbox;
+    float box[16][6];
+    struct { int total, n; struct { int weight, n; Quad *q; } *v; } part[];
+} State;
+
+typedef struct {
+    int layer, frames, time, n, last;
+    bool lerp;
+    int *seq;
+    u8 *px;
+} Anim;
+
+static struct {
+    char name[56];
+    bool trans;
+} tex[MAXTEX];
+static u8 (*texels)[TEX * TEX * 4];
+static u16 tex_hash[MAXTEX * 2];
+static int ntex, fluid_tex[2][3];
+static atomic_int nanim;
+static Anim anims[128];
+
+static struct {
+    _Atomic(State *) *s;
+    pthread_mutex_t lock;
+    Arena mem;
+    u8 *op, *emit, *cover, *fluid, *full, *solid;
+} model = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static int tex_find(const char *id) {
+    id = bare(id);
+    if (!strncmp(id, "block/", 6)) id += 6;
+    for (u32 h = hash(id, strlen(id)) % LEN(tex_hash); tex_hash[h]; h = (h + 1) % LEN(tex_hash))
+        if (!strcmp(tex[tex_hash[h]].name, id)) return tex_hash[h];
+    return 0;
+}
+
+static u8 *png(const char *name, int *w, int *h) {
+    size_t n;
+    char *d = jar_get(name, &n);
+    png_image p = {.version = PNG_IMAGE_VERSION};
+    if (!d || !png_image_begin_read_from_memory(&p, d, n)) return free(d), nullptr;
+    p.format = PNG_FORMAT_RGBA;
+    u8 *px = xalloc(PNG_IMAGE_SIZE(p));
+    *w = p.width, *h = p.height;
+    if (!png_image_finish_read(&p, nullptr, px, 0, nullptr)) die("damaged texture %s", name);
+    free(d);
+    return px;
+}
+
+static void frame_scale(u8 *o, const u8 *px, int w, int f) {
+    for (int y = 0; y < TEX; y++)
+        for (int x = 0; x < TEX; x++) memcpy(o + (y * TEX + x) * 4, px + ((y * w / TEX + f * w) * w + x * w / TEX) * 4, 4);
+}
+
+static void tex_load(int i, void *u) {
+    (void)u;
+    i += BLOCKTEX;
+    int w, h;
+    char *path = fmt("assets/minecraft/textures/block/%s.png", tex[i].name);
+    u8 *px = png(path, &w, &h);
+    if (!px) die("missing texture %s", tex[i].name);
+    frame_scale(texels[i], px, w, 0);
+    for (int k = 3; k < w * w * 4; k += 4) tex[i].trans |= px[k] && px[k] != 255;
+    Arena a = nullptr;
+    J *m = jar_json(&a, "%s.mcmeta", path), *an = m ? jget(m, "animation") : nullptr;
+    if (an) {
+        Anim *q = anims + atomic_fetch_add(&nanim, 1);
+        J *fr = jget(an, "frames");
+        *q = (Anim){.layer = i, .frames = h / w, .time = jnum(an, "frametime", 1), .last = -1, .lerp = jnum(an, "interpolate", 0)};
+        for (J *k = fr ? fr->kid : nullptr; k; k = k->next) q->n++;
+        q->seq = xalloc((q->n ? q->n : q->frames) * 4);
+        int at = 0;
+        for (J *k = fr ? fr->kid : nullptr; k; k = k->next) q->seq[at++] = k->t == 'n' ? k->n : jnum(k, "index", 0);
+        for (; !fr && at < q->frames; at++) q->seq[at] = at;
+        if (!q->n) q->n = q->frames;
+        q->px = xalloc(q->frames * TEX * TEX * 4ul);
+        for (int k = 0; k < q->frames; k++) frame_scale(q->px + k * TEX * TEX * 4, px, w, k);
+    }
+    afree(&a);
+    free(path), free(px);
+}
+
+static void textures_init(void) {
+    static const char dir[] = "assets/minecraft/textures/block/";
+    int w, h;
+    ntex = BLOCKTEX;
+    for (int i = 0; i < jar.count; i++) {
+        const char *n = (const char *)jar.e[i].name;
+        int l = jar.e[i].nlen, d = sizeof dir - 1;
+        if (l < d + 5 || memcmp(n, dir, d) || memcmp(n + l - 4, ".png", 4)) continue;
+        if (ntex == MAXTEX || l - d - 4 >= (int)sizeof tex->name) die("too many textures");
+        memcpy(tex[ntex].name, n + d, l - d - 4);
+        u32 q = hash(tex[ntex].name, l - d - 4) % LEN(tex_hash);
+        while (tex_hash[q]) q = (q + 1) % LEN(tex_hash);
+        tex_hash[q] = ntex++;
+    }
+    texels = xalloc(ntex * sizeof *texels);
+    for (int i = 0; i < TEX * TEX; i++) memcpy(texels[0] + i * 4, (i / TEX / 16 ^ i % TEX / 16) & 1 ? "\0\0\0\xff" : "\xf8\0\xf8\xff", 4);
+    memset(texels[1], 255, sizeof *texels);
+    u8 *f = png("assets/minecraft/textures/font/ascii.png", &w, &h);
+    if (!f || w != 128 || h != 128) die("missing font");
+    for (int c = 0; c < 256; c++)
+        for (int i = 0; i < TEX * TEX; i++) memcpy(texels[GLYPH + c] + i * 4, f + ((c / 16 * 8 + i / TEX / 4) * 128 + c % 16 * 8 + i % TEX / 4) * 4, 4);
+    free(f);
+    static const char *sky[] = {"sun", "moon/full_moon", "moon/waning_gibbous", "moon/third_quarter", "moon/waning_crescent", "moon/new_moon", "moon/waxing_crescent", "moon/first_quarter", "moon/waxing_gibbous"};
+    for (int i = 0; i < LEN(sky); i++, free(f)) {
+        char *p = fmt("assets/minecraft/textures/environment/celestial/%s.png", sky[i]);
+        if (!(f = png(p, &w, &h))) die("missing %s", p);
+        frame_scale(texels[SUN + i], f, w, 0);
+        free(p);
+    }
+    if (!(f = png("assets/minecraft/textures/environment/clouds.png", &w, &h)) || w != 256 || h != 256) die("missing clouds");
+    for (int i = 0; i < 65536; i++) memcpy(texels[CLOUD + i / 8192 * 8 + i % 256 / 32] + (i / 256 % 32 * 32 + i % 32) * 4, f + i * 4, 4);
+    free(f);
+    parallel(ntex - BLOCKTEX, tex_load, nullptr);
+    static const char *fl[] = {"water_still", "water_flow", "water_overlay", "lava_still", "lava_flow", "lava_flow"};
+    for (int i = 0; i < 6; i++) fluid_tex[i / 3][i % 3] = tex_find(fl[i]);
+}
+
+static void mip(const u8 *s, u8 *d, int n) {
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            int c[4] = {}, a = 0;
+            for (int i = 0; i < 4; i++) {
+                const u8 *p = s + ((y * 2 + i / 2) * n * 2 + x * 2 + i % 2) * 4;
+                for (int k = 0; k < 3; k++) c[k] += p[k] * p[3];
+                a += p[3];
+            }
+            for (int k = 0; k < 3; k++) *d++ = a ? c[k] / a : 0;
+            *d++ = a / 4;
+        }
+}
+
+static void rot(float *p, int ax, float deg, float sc) {
+    int a = (ax + 1) % 3, b = (ax + 2) % 3;
+    float c = cosf(deg * (float)M_PI / 180), s = sinf(deg * (float)M_PI / 180), u = p[a], v = p[b];
+    p[a] = (u * c - v * s) * sc, p[b] = (u * s + v * c) * sc;
+}
+
+static void face_uv(int d, const float *p, float *uv) {
+    uv[0] = 16 * (d == NORTH ? 1 - p[0] : d == WEST ? p[2] : d == EAST ? 1 - p[2] : p[0]);
+    uv[1] = 16 * (d == DOWN ? 1 - p[2] : d == UP ? p[2] : 1 - p[1]);
+}
+
+static int dir_of(const char *s) {
+    static const char k[] = "dunswe";
+    return s ? strchr(k, *s) - k : 6;
+}
+
+static Quad *model_bake(Arena *mem, const J *v, int *n, State *s) {
+    static const u8 corner[6][4] = {{4, 0, 1, 5}, {2, 6, 7, 3}, {3, 1, 0, 2}, {6, 4, 5, 7}, {2, 0, 4, 6}, {7, 5, 1, 3}};
+    J *chain[16], *el = nullptr;
+    int nc = 0, ao = -1, rx = jnum(v, "x", 0), ry = jnum(v, "y", 0), rz = jnum(v, "z", 0);
+    bool lock = jnum(v, "uvlock", 0);
+    for (const char *id = js(v, "model"); id && nc < 16; id = js(chain[nc - 1], "parent")) {
+        if (!(chain[nc] = jar_json(mem, "assets/minecraft/models/%s.json", id))) break;
+        if (!el) el = jget(chain[nc], "elements");
+        if (ao < 0) ao = jnum(chain[nc], "ambientocclusion", -1);
+        nc++;
+    }
+    *n = 0;
+    for (J *e = el ? el->kid : nullptr; e; e = e->next)
+        for (J *f = jget(e, "faces")->kid; f; f = f->next) ++*n;
+    Quad *out = anew(&model.mem, *n * sizeof *out + 1), *q = out;
+    for (J *e = el ? el->kid : nullptr; e; e = e->next) {
+        float b[2][3];
+        J *a0 = jget(e, "from")->kid, *a1 = jget(e, "to")->kid, *r = jget(e, "rotation");
+        for (int i = 0; i < 3; i++, a0 = a0->next, a1 = a1->next) b[0][i] = a0->n / 16, b[1][i] = a1->n / 16;
+        if (s && !r && s->nbox < LEN(s->box)) {
+            float *x = s->box[s->nbox++];
+            for (int i = 0; i < 2; i++) {
+                float p[3] = {b[i][0] - .5f, b[i][1] - .5f, b[i][2] - .5f};
+                rot(p, 2, -rz, 1), rot(p, 0, -rx, 1), rot(p, 1, -ry, 1);
+                for (int k = 0; k < 3; k++) {
+                    float t = roundf((p[k] + .5f) * 4096) / 4096;
+                    x[k] = i ? MIN(x[k], t) : t, x[k + 3] = i ? MAX(x[k + 3], t) : t;
+                }
+            }
+        }
+        for (J *f = jget(e, "faces")->kid; f; f = f->next, q++) {
+            int d = dir_of(f->k), turn = jnum(f, "rotation", 0) / 90;
+            J *uv = jget(f, "uv"), *t = jget(f, "texture");
+            float w[4];
+            for (int g = 0; t && t->t == 's' && *t->s == '#' && g < 16; g++) {
+                const char *k = t->s + 1;
+                t = nullptr;
+                for (int i = 0; i < nc && !t; i++) {
+                    J *m = jget(chain[i], "textures");
+                    if (m) t = jget(m, k);
+                }
+            }
+            *q = (Quad){.cull = dir_of(js(f, "cullface")), .light = jnum(e, "light_emission", 0), .tint = jget(f, "tintindex"), .ao = ao};
+            if (t) q->layer = tex_find(t->t == 's' ? t->s : js(t, "sprite")), q->trans = tex[q->layer].trans || (t->t == '{' && jnum(t, "force_translucent", 0));
+            if (uv) {
+                J *u = uv->kid;
+                for (int i = 0; i < 4; i++, u = u->next) w[i] = u->n;
+            } else {
+                float lo[2], hi[2];
+                face_uv(d, b[0], lo), face_uv(d, b[1], hi);
+                w[0] = MIN(lo[0], hi[0]), w[2] = MAX(lo[0], hi[0]), w[1] = MIN(lo[1], hi[1]), w[3] = MAX(lo[1], hi[1]);
+            }
+            for (int i = 0; i < 4; i++) {
+                int c = corner[d][i], w4 = (i + turn) & 3;
+                float *p = q->p[i];
+                p[0] = b[c & 1][0], p[1] = b[c >> 1 & 1][1], p[2] = b[c >> 2][2];
+                q->uv[i][0] = w[w4 >= 2 ? 2 : 0], q->uv[i][1] = w[w4 == 1 || w4 == 2 ? 3 : 1];
+                if (r) {
+                    J *o = jget(r, "origin")->kid;
+                    float at[3] = {o->n / 16, o->next->n / 16, o->next->next->n / 16};
+                    for (int k = 0; k < 3; k++) p[k] -= at[k];
+                    if (js(r, "axis")) {
+                        float g = jnum(r, "angle", 0);
+                        rot(p, *js(r, "axis") - 'x', g, jnum(r, "rescale", 0) ? 1 / cosf(g * (float)M_PI / 180) : 1);
+                    } else rot(p, 0, jnum(r, "x", 0), 1), rot(p, 1, jnum(r, "y", 0), 1), rot(p, 2, jnum(r, "z", 0), 1);
+                    for (int k = 0; k < 3; k++) p[k] += at[k];
+                }
+                for (int k = 0; k < 3; k++) p[k] -= .5f;
+                if (rz) rot(p, 2, -rz, 1);
+                if (rx) rot(p, 0, -rx, 1);
+                if (ry) rot(p, 1, -ry, 1);
+                for (int k = 0; k < 3; k++) p[k] = roundf((p[k] + .5f) * 65536) / 65536;
+            }
+            if (q->cull < 6 && (rx | ry | rz)) {
+                float c[3] = {FACING[q->cull][0], FACING[q->cull][1], FACING[q->cull][2]};
+                rot(c, 2, -rz, 1), rot(c, 0, -rx, 1), rot(c, 1, -ry, 1);
+                for (int k = 0; k < 6; k++)
+                    if (c[0] * FACING[k][0] + c[1] * FACING[k][1] + c[2] * FACING[k][2] > .9f) q->cull = k;
+            }
+            float u[3], g[3], m[3], best = 0;
+            for (int k = 0; k < 3; k++) u[k] = q->p[1][k] - q->p[0][k], g[k] = q->p[2][k] - q->p[1][k];
+            for (int k = 0; k < 3; k++) m[k] = u[(k + 1) % 3] * g[(k + 2) % 3] - u[(k + 2) % 3] * g[(k + 1) % 3];
+            for (int k = 0; k < 6; k++) {
+                float s = m[0] * FACING[k][0] + m[1] * FACING[k][1] + m[2] * FACING[k][2];
+                if (s > best + 1e-6f) best = s, q->dir = k;
+            }
+            q->shade = q->dir;
+            if (js(e, "shade_direction_override")) q->shade = dir_of(js(e, "shade_direction_override"));
+            if (lock && (rx | ry))
+                for (int i = 0; i < 4; i++) face_uv(q->dir, q->p[i], q->uv[i]);
+        }
+    }
+    return out;
+}
+
+static bool match_value(const Blk *b, int st, const char *k, const char *v) {
+    int p = prop_index(b, k, strlen(k));
+    size_t n, l;
+    if (p < 0) return false;
+    const char *s = state_str(b, st, p, &n);
+    bool neg = *v == '!';
+    for (v += neg; *v; v += l + (v[l] == '|')) {
+        l = strcspn(v, "|");
+        if (l == n && !memcmp(v, s, n)) return !neg;
+    }
+    return neg;
+}
+
+static bool match_when(const Blk *b, int st, const J *w) {
+    for (J *k = w->kid; k; k = k->next) {
+        if (k->t == '[') {
+            bool any = false, all = true;
+            for (J *c = k->kid; c; c = c->next) {
+                bool m = match_when(b, st, c);
+                any |= m, all &= m;
+            }
+            if (!(strcmp(k->k, "OR") ? all : any)) return false;
+        } else if (!match_value(b, st, k->k, k->t == 's' ? k->s : k->n ? "true" : "false")) return false;
+    }
+    return true;
+}
+
+static bool match_variant(const Blk *b, int st, char *key) {
+    while (*key) {
+        size_t e = strcspn(key, "="), l = strcspn(key, ","), n;
+        int p = prop_index(b, key, e);
+        if (p < 0) return false;
+        const char *s = state_str(b, st, p, &n);
+        if (n != l - e - 1 || memcmp(s, key + e + 1, n)) return false;
+        key += l + (key[l] == ',');
+    }
+    return true;
+}
+
+static State *state_bake(int st) {
+    pthread_mutex_lock(&model.lock);
+    State *s = atomic_load(model.s + st);
+    if (s) return pthread_mutex_unlock(&model.lock), s;
+    const Blk *b = blk + state_blk[st];
+    Arena a = nullptr;
+    J *j = jar_json(&a, "assets/minecraft/blockstates/%s.json", b->name), *use[64], *vs = j ? jget(j, "variants") : nullptr, *mp = j ? jget(j, "multipart") : nullptr;
+    int n = 0;
+    for (J *v = vs ? vs->kid : nullptr; v && !n; v = v->next)
+        if (match_variant(b, st, v->k)) use[n++] = v;
+    for (J *m = mp ? mp->kid : nullptr; m && n < 64; m = m->next)
+        if (!jget(m, "when") || match_when(b, st, jget(m, "when"))) use[n++] = jget(m, "apply");
+    s = anew(&model.mem, sizeof *s + n * sizeof *s->part);
+    s->n = n, s->nbox = 0;
+    int cover = 0;
+    for (int i = 0; i < n; i++) {
+        J *v = use[i]->t == '[' ? use[i]->kid : use[i];
+        int c = 0;
+        for (J *k = v; k; k = use[i]->t == '[' ? k->next : nullptr) c++;
+        s->part[i].v = anew(&model.mem, c * sizeof *s->part->v);
+        s->part[i].n = c, s->part[i].total = 0;
+        for (int k = 0; k < c; k++, v = v->next) {
+            s->part[i].total += s->part[i].v[k].weight = jnum(v, "weight", 1);
+            s->part[i].v[k].q = model_bake(&a, v, &s->part[i].v[k].n, k ? nullptr : s);
+        }
+        for (int k = 0; k < s->part[i].v->n; k++) {
+            const Quad *q = s->part[i].v->q + k;
+            int ax = q->dir == WEST || q->dir == EAST ? 0 : q->dir < 2 ? 1 : 2, u = (ax + 1) % 3, w = (ax + 2) % 3;
+            float at = q->dir & 1, lo[2] = {1, 1}, hi[2] = {};
+            bool flat = true;
+            for (int c2 = 0; c2 < 4; c2++) {
+                flat &= q->p[c2][ax] == at;
+                lo[0] = MIN(lo[0], q->p[c2][u]), hi[0] = MAX(hi[0], q->p[c2][u]), lo[1] = MIN(lo[1], q->p[c2][w]), hi[1] = MAX(hi[1], q->p[c2][w]);
+            }
+            if (flat && lo[0] <= 0 && lo[1] <= 0 && hi[0] >= 1 && hi[1] >= 1) cover |= 1 << q->dir;
+        }
+    }
+    for (int i = 0; i < s->nbox; i++)
+        if (strstr(b->name, "fence") || strstr(b->name, "wall")) s->box[i][4] = MAX(s->box[i][4], 1.5f);
+    bool glass = strstr(b->name, "glass"), wet = b->flags & F_WATER || state_is(st, "waterlogged", "true") || strstr(b->name, "kelp") || strstr(b->name, "seagrass");
+    model.fluid[st] = wet ? 1 : b->flags & F_LAVA ? 2 : 0;
+    model.solid[st] = cover == 63 && !(b->flags & F_NOOCC);
+    model.full[st] = cover == 63 && !(b->flags & F_NOCOL) && !glass;
+    model.cover[st] = b->flags & F_NOOCC ? 0 : cover;
+    model.op[st] = model.solid[st] ? 15 : model.fluid[st] || b->flags & F_LEAF || (cover == 63 && !glass) ? 1 : 0;
+    model.emit[st] = emission(st);
+    afree(&a);
+    atomic_store(model.s + st, s);
+    pthread_mutex_unlock(&model.lock);
+    return s;
+}
+
+static State *state_get(int st) {
+    State *s = atomic_load_explicit(model.s + st, memory_order_acquire);
+    return s ? s : state_bake(st);
+}
+
+static void models_init(void) {
+    model.s = xalloc(nstates * sizeof *model.s);
+    u8 **t[] = {&model.op, &model.emit, &model.cover, &model.fluid, &model.full, &model.solid};
+    for (int i = 0; i < LEN(t); i++) *t[i] = xalloc(nstates);
+}
+
+static u32 tints[LEN(W.biome)][4];
+
+static void tints_init(void) {
+    static const char *f[] = {"grass", "foliage", "dry_foliage"};
+    u8 *m[3];
+    int w, h;
+    for (int i = 0; i < 3; i++) {
+        char *p = fmt("assets/minecraft/textures/colormap/%s.png", f[i]);
+        if (!(m[i] = png(p, &w, &h)) || w != 256 || h != 256) die("missing colormap %s", f[i]);
+        free(p);
+    }
+    for (int i = 0; i < W.nbiome; i++) {
+        Biome *b = W.biome + i;
+        double t = CLAMP((double)b->temp, 0., 1.), r = CLAMP((double)b->rain, 0., 1.) * t;
+        int at = ((int)((1 - r) * 255) << 8 | (int)((1 - t) * 255)) * 4;
+        u32 *o = tints[i], set[3] = {b->grass, b->foliage, b->dry};
+        for (int k = 0; k < 3; k++) o[k] = set[k] != ~0u ? set[k] : (u32)m[k][at] << 16 | m[k][at + 1] << 8 | m[k][at + 2];
+        if (b->mod == 1) o[0] = 0x6a7039;
+        if (b->mod == 2) o[0] = ((o[0] & 0xfefefe) + 0x28340a) >> 1;
+        o[3] = b->water;
+    }
+    for (int i = 0; i < 3; i++) free(m[i]);
+}
+
+typedef struct {
+    int cx, cz, nsolid, ntrans, top;
+    Vtx *v;
+} Mesh;
+
+enum { AW = 50, AL = AW * AW };
+
+typedef struct {
+    int h;
+    size_t cap, vcap[2];
+    u16 *st;
+    u8 *sky, *blk;
+    u32 *queue;
+    Vtx *v[2];
+    int n[2];
+    u32 tint[256][4];
+} Area;
+
+static const int STEP[6] = {-AL, AL, -AW, AW, -1, 1};
+
+static void spread(Area *a, u8 *l, int n) {
+    for (int i = 0; i < n; i++) {
+        int c = a->queue[i], v = l[c] - 1, sc = model.cover[a->st[c]];
+        if (v <= 0) continue;
+        for (int d = 0; d < 6; d++) {
+            int k = c + STEP[d], s = a->st[k];
+            if (l[k] >= v || model.op[s] == 15 || (sc >> d & 1) || (model.cover[s] >> (d ^ 1) & 1)) continue;
+            l[k] = v;
+            a->queue[n++] = k;
+        }
+    }
+}
+
+static void light(Area *a) {
+    static _Thread_local int lo[AL];
+    int top = (a->h + 1) * AL, n = 0;
+    u16 seen = 0;
+    memset(a->sky, 0, a->cap), memset(a->blk, 0, a->cap);
+    memset(a->sky + top, 15, AL * 2);
+    for (int i = 0; i < AL; i++) lo[i] = a->h + 1;
+    for (int z = 1; z < AW - 1; z++)
+        for (int x = 1; x < AW - 1; x++) {
+            int c = top + z * AW + x, y = a->h + 1;
+            while (y > 1) {
+                int s = a->st[c - AL];
+                if (model.op[s] || model.cover[s] & 2 || model.cover[a->st[c]] & 1) break;
+                a->sky[c -= AL] = 15, y--;
+            }
+            lo[z * AW + x] = y;
+        }
+    for (int z = 1; z < AW - 1; z++)
+        for (int x = 1; x < AW - 1; x++) {
+            int i = z * AW + x, m = MAX(MAX(lo[i - 1], lo[i + 1]), MAX(lo[i - AW], lo[i + AW]));
+            for (int y = lo[i]; y <= MAX(m - 1, lo[i]) && y <= a->h + 1; y++) a->queue[n++] = y * AL + i;
+        }
+    spread(a, a->sky, n);
+    for (int c = AL; c < top; c++) seen |= 1 << model.emit[a->st[c]];
+    for (int e = 15; e; e--) {
+        if (!(seen >> e & 1)) continue;
+        n = 0;
+        for (int c = AL; c < top; c++)
+            if (model.emit[a->st[c]] == e && a->blk[c] < e) a->blk[c] = e, a->queue[n++] = c;
+        spread(a, a->blk, n);
+    }
+}
+
+static int packed(const Area *a, int c) { return a->sky[c] << 20 | MAX(a->blk[c], model.emit[a->st[c]]) << 4; }
+static float bright(const Area *a, int c) { return model.full[a->st[c]] ? .2f : 1; }
+static bool clear(const Area *a, int c) { return !model.solid[a->st[c]]; }
+
+static int blend(int a, int b, int c, int d) {
+    int *p[3] = {&a, &b, &c};
+    if (d >> 16 > 32 || (d & 255) > 32)
+        for (int i = 0; i < 3; i++) *p[i] = !*p[i] ? d : *p[i] >> 16 ? *p[i] : *p[i] | (d & 0xff0000);
+    return (a + b + c + d) >> 2 & 0xff00ff;
+}
+
+static void put(Area *a, int t, const float p[4][3], const float uv[4][2], int layer, const int *l, const float *k, u32 col, int alpha) {
+    if ((size_t)a->n[t] + 4 > a->vcap[t]) {
+        a->vcap[t] = a->vcap[t] ? a->vcap[t] * 2 : 1 << 16;
+        if (!(a->v[t] = realloc(a->v[t], a->vcap[t] * sizeof(Vtx)))) die("out of memory");
+    }
+    Vtx *v = a->v[t] + a->n[t];
+    a->n[t] += 4;
+    for (int i = 0; i < 4; i++) {
+        u32 c = (u32)alpha << 24;
+        for (int q = 0; q < 3; q++) c |= (u32)((col >> (16 - 8 * q) & 255) * k[i] + .5f) << (8 * q);
+        v[i] = (Vtx){(p[i][0] + 8) * 2048 + .5f, (p[i][1] + 8) * 128 + .5f, (p[i][2] + 8) * 2048 + .5f, (l[i] >> 16) | (l[i] & 255) << 8,
+                     (u32)(uv[i][0] * 32 + 256.5f) | (u32)(uv[i][1] * 32 + 256.5f) << 10 | (u32)layer << 20, c};
+    }
+}
+
+static void quad(Area *a, const Quad *q, int c, const float *o, u32 col) {
+    static const u8 side[6][4] = {{WEST, EAST, NORTH, SOUTH}, {EAST, WEST, NORTH, SOUTH}, {UP, DOWN, EAST, WEST}, {WEST, EAST, DOWN, UP}, {UP, DOWN, NORTH, SOUTH}, {DOWN, UP, NORTH, SOUTH}};
+    int d = q->dir, ax = d < 2 ? 1 : d < 4 ? 2 : 0, st = a->st[c], l[4];
+    float k[4], p[4][3], e = q->p[0][ax];
+    bool flat = e == q->p[1][ax] && e == q->p[2][ax] && e == q->p[3][ax], cubic = flat && ((d & 1 ? e > .9999f : e < 1e-4f) || model.full[st]);
+    if (q->ao && !model.emit[st]) {
+        int b = cubic ? c + STEP[d] : c, s[4], pl[4], cl[2][2], own = cubic || clear(a, c + STEP[d]) ? packed(a, c + STEP[d]) : packed(a, c);
+        float sh[4], cs[2][2], ob = bright(a, b);
+        bool open[4];
+        for (int i = 0; i < 4; i++) s[i] = b + STEP[side[d][i]], pl[i] = packed(a, s[i]), sh[i] = bright(a, s[i]), open[i] = clear(a, s[i] + STEP[d]);
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) {
+                int n = open[i] || open[2 + j] ? s[i] + STEP[side[d][2 + j]] : s[0];
+                cs[i][j] = (sh[i] + sh[2 + j] + bright(a, n) + ob) * .25f;
+                cl[i][j] = blend(pl[2 + j], pl[i], packed(a, n), own);
+            }
+        for (int i = 0; i < 4; i++) {
+            float w[2];
+            for (int j = 0; j < 2; j++) {
+                const signed char *v = FACING[side[d][j * 2]];
+                float t = v[0] ? q->p[i][0] : v[1] ? q->p[i][1] : q->p[i][2];
+                w[j] = CLAMP(v[0] + v[1] + v[2] > 0 ? t : 1 - t, 0.f, 1.f);
+            }
+            float f[4] = {w[0] * w[1], w[0] * (1 - w[1]), (1 - w[0]) * w[1], (1 - w[0]) * (1 - w[1])}, bl = 0, sk = 0;
+            k[i] = 0;
+            for (int j = 0; j < 4; j++) k[i] += cs[j >> 1][j & 1] * f[j], sk += (cl[j >> 1][j & 1] >> 16) * f[j], bl += (cl[j >> 1][j & 1] & 255) * f[j];
+            l[i] = (int)sk << 16 | (int)bl;
+        }
+    } else
+        for (int i = 0; i < 4; i++) k[i] = 1, l[i] = packed(a, cubic ? c + STEP[d] : c);
+    for (int i = 0; i < 4; i++) {
+        k[i] *= SHADE[q->shade];
+        if (q->light) l[i] = (l[i] & 0xff0000) | MAX(l[i] & 255, q->light << 4);
+        for (int j = 0; j < 3; j++) p[i][j] = q->p[i][j] + o[j];
+    }
+    put(a, q->trans, p, q->uv, q->layer, l, k, q->tint ? col : 0xffffff, 255);
+}
+
+static float fluid_height(const Area *a, int c, int f) {
+    int s = a->st[c];
+    if (model.fluid[s] != f) return model.solid[s] || model.full[s] ? -1 : 0;
+    if (model.fluid[a->st[c + AL]] == f) return 1;
+    const Blk *b = blk + state_blk[s];
+    int l = b->flags & (F_WATER | F_LAVA) && b->nprop ? state_val(b, s, 0) : 0;
+    return (l == 0 || l >= 8 ? 8 : 8 - l) / 9.f;
+}
+
+static float fluid_corner(const Area *a, int c, int f, float own, float p, float q, int diag) {
+    if (p >= 1 || q >= 1) return 1;
+    float s = 0, w = 0, h[4] = {own, p, q, -1};
+    if (p > 0 || q > 0) h[3] = fluid_height(a, c + diag, f);
+    if (h[3] >= 1) return 1;
+    for (int i = 0; i < 4; i++) {
+        float k = h[i] >= .8f ? 10 : h[i] >= 0 ? 1 : 0;
+        s += h[i] * k, w += k;
+    }
+    return s / w;
+}
+
+static void fluid(Area *a, int c, const float *o, u32 col) {
+    int f = model.fluid[a->st[c]], t = f == 1, l = packed(a, c), u = packed(a, c + AL), *tx = fluid_tex[f - 1];
+    u32 k = f == 1 ? col : 0xffffff;
+    float own = fluid_height(a, c, f), h[4] = {1, 1, 1, 1}, n[4];
+    l = MAX(l >> 16, u >> 16) << 16 | MAX(l & 255, u & 255);
+    int ll[4] = {l, l, l, l};
+    if (own < 1) {
+        for (int i = 0; i < 4; i++) n[i] = fluid_height(a, c + STEP[2 + i], f);
+        for (int i = 0; i < 4; i++) h[i] = fluid_corner(a, c, f, own, n[i >> 1], n[2 + (i & 1)], STEP[2 + (i >> 1)] + STEP[4 + (i & 1)]);
+    }
+    int self = model.cover[a->st[c]], up = a->st[c + AL], dn = a->st[c - AL];
+    if (model.fluid[up] != f && !(model.cover[up] & 1 && MIN(MIN(h[0], h[1]), MIN(h[2], h[3])) >= 1)) {
+        float p[4][3] = {{o[0], o[1] + h[0], o[2]}, {o[0], o[1] + h[2], o[2] + 1}, {o[0] + 1, o[1] + h[3], o[2] + 1}, {o[0] + 1, o[1] + h[1], o[2]}}, r[4][3];
+        const float uv[4][2] = {{0, 0}, {0, 16}, {16, 16}, {16, 0}}, ur[4][2] = {{0, 0}, {16, 0}, {16, 16}, {0, 16}};
+        put(a, t, p, uv, tx[0], ll, (float[]){1, 1, 1, 1}, k, 255);
+        for (int i = 0; i < 4; i++) memcpy(r[i], p[(4 - i) & 3], sizeof *r);
+        put(a, t, r, ur, tx[0], ll, (float[]){1, 1, 1, 1}, k, 255);
+    }
+    if (model.fluid[dn] != f && !(model.cover[dn] & 2) && !(self & 1)) {
+        float p[4][3] = {{o[0], o[1], o[2]}, {o[0] + 1, o[1], o[2]}, {o[0] + 1, o[1], o[2] + 1}, {o[0], o[1], o[2] + 1}};
+        int b = packed(a, c - AL), lb[4] = {b, b, b, b};
+        put(a, t, p, (const float[4][2]){{0, 0}, {16, 0}, {16, 16}, {0, 16}}, tx[0], lb, (float[]){.5f, .5f, .5f, .5f}, k, 255);
+    }
+    static const u8 e[4][2] = {{0, 1}, {3, 2}, {2, 0}, {1, 3}};
+    for (int d = 2; d < 6; d++) {
+        int s = a->st[c + STEP[d]];
+        if (model.fluid[s] == f || self >> d & 1 || model.cover[s] >> (d ^ 1) & 1) continue;
+        const Blk *b = blk + state_blk[s];
+        bool over = f == 1 && b->flags & (F_LEAF | F_SELF);
+        float p[4][3], r[4][3], ha = h[e[d - 2][0]], hb = h[e[d - 2][1]], sh = d < 4 ? .8f : .6f;
+        for (int i = 0; i < 4; i++) {
+            int q = e[d - 2][i == 1 || i == 2];
+            p[i][0] = o[0] + (d == WEST ? .001f : d == EAST ? .999f : (q & 1)), p[i][2] = o[2] + (d == NORTH ? .001f : d == SOUTH ? .999f : (q >> 1));
+            p[i][1] = o[1] + (i == 0 ? ha : i == 1 ? hb : 0);
+        }
+        const float uv[4][2] = {{0, (1 - ha) * 8}, {8, (1 - hb) * 8}, {8, 8}, {0, 8}};
+        float ur[4][2];
+        put(a, t, p, uv, tx[over ? 2 : 1], ll, (float[]){sh, sh, sh, sh}, k, 255);
+        if (over) continue;
+        for (int i = 0; i < 4; i++) memcpy(r[i], p[(4 - i) & 3], sizeof *r), memcpy(ur[i], uv[(4 - i) & 3], sizeof *ur);
+        put(a, t, r, ur, tx[1], ll, (float[]){sh, sh, sh, sh}, k, 255);
+    }
+}
+
+static int legacy_int(i64 seed, int n) {
+    u64 s = jseed(seed);
+    return jint(&s, n);
+}
+
+static _Thread_local Area area;
+
+static void thread_free(void) {
+    for (int i = 0; i < T.ncache; i++) free(T.c[i].b);
+    if (T.mem) munmap(T.mem, ARENA_FLOATS * 4ul);
+    free(T.c), free(gen), free(area.st), free(area.sky), free(area.blk), free(area.queue), free(area.v[0]), free(area.v[1]);
+    T = (Ctx){}, gen = nullptr, area = (Area){};
+}
+
+static Mesh *mesh_build(Chunk *const nb[9]) {
+    Area *a = &area;
+    const Chunk *me = nb[4];
+    int h = 0;
+    for (int i = 0; i < 9; i++) h = MAX(h, nb[i]->top);
+    size_t need = (size_t)(h + 4) * AL;
+    a->h = h, a->n[0] = a->n[1] = 0;
+    if (a->cap < need) {
+        free(a->st), free(a->sky), free(a->blk), free(a->queue);
+        a->cap = need, a->st = xalloc(need * 2), a->sky = xalloc(need), a->blk = xalloc(need), a->queue = xalloc(need * 4);
+    }
+    int stone = S_STONE;
+    state_get(stone), state_get(S_AIR);
+    for (size_t i = 0; i < a->cap; i++) a->st[i] = i < AL ? stone : S_AIR;
+    for (int i = 0; i < 9; i++) {
+        int ox = i % 3 * 16 + 1, oz = i / 3 * 16 + 1, last = -1;
+        for (int y = 0; y < nb[i]->top; y++)
+            for (int z = 0; z < 16; z++) {
+                u16 *o = a->st + (y + 1) * AL + (oz + z) * AW + ox;
+                const u16 *s = nb[i]->b + (y << 8 | z << 4);
+                memcpy(o, s, 32);
+                for (int x = 0; x < 16; x++)
+                    if (s[x] != last) state_get(last = s[x]);
+            }
+    }
+    for (int y = 1; y < h + 3; y++)
+        for (int i = 0; i < AW; i++) {
+            u16 *p = a->st + y * AL;
+            p[i] = p[(AW - 1) * AW + i] = p[i * AW] = p[i * AW + AW - 1] = stone;
+        }
+    for (int i = 0; i < AL; i++) a->st[(h + 3) * AL + i] = stone;
+    light(a);
+    for (int i = 0; i < 256; i++)
+        for (int k = 0; k < 4; k++) {
+            int s[3] = {};
+            for (int j = 0; j < 25; j++) {
+                int x = 16 + (i & 15) + j % 5 - 2, z = 16 + (i >> 4) + j / 5 - 2;
+                u32 t = tints[nb[z / 16 * 3 + x / 16]->biome[(z & 15) << 4 | (x & 15)]][k];
+                for (int q = 0; q < 3; q++) s[q] += t >> (16 - 8 * q) & 255;
+            }
+            a->tint[i][k] = s[0] / 25 << 16 | s[1] / 25 << 8 | s[2] / 25;
+        }
+    for (int y = 0; y < me->top; y++)
+        for (int i = 0; i < 256; i++) {
+            int s = me->b[y << 8 | i], c = (y + 1) * AL + ((i >> 4) + 17) * AW + (i & 15) + 17, hid = 0;
+            const Blk *b = blk + state_blk[s];
+            if (b->flags & F_AIR) continue;
+            for (int d = 0; d < 6; d++) {
+                int n = a->st[c + STEP[d]];
+                hid |= (model.cover[n] >> (d ^ 1) & 1 || (b->flags & F_SELF && state_blk[n] == state_blk[s])) << d;
+            }
+            if (hid == 63 && model.solid[s]) continue;
+            float o[3] = {i & 15, y, i >> 4};
+            int tn = b->tint, wx = me->cx * 16 + (i & 15), wz = me->cz * 16 + (i >> 4);
+            u32 col = tn == T_CONST ? b->color : tn == T_DRY ? a->tint[i][2] : tn == T_FOLIAGE ? a->tint[i][1] : a->tint[i][0];
+            if (model.fluid[s]) fluid(a, c, o, a->tint[i][3]);
+            const State *m = state_get(s);
+            for (int p = 0; p < m->n; p++) {
+                int v = 0;
+                if (m->part[p].n > 1)
+                    for (int r = legacy_int(pos_seed(wx, y + MINY, wz), m->part[p].total); (r -= m->part[p].v[v].weight) >= 0;) v++;
+                for (int k = 0; k < m->part[p].v[v].n; k++) {
+                    const Quad *q = m->part[p].v[v].q + k;
+                    if (q->cull == 6 || !(hid >> q->cull & 1)) quad(a, q, c, o, col);
+                }
+            }
+        }
+    Mesh *m = xalloc(sizeof *m);
+    *m = (Mesh){me->cx, me->cz, a->n[0], a->n[1], me->top, malloc((a->n[0] + a->n[1] + 1ul) * sizeof(Vtx))};
+    if (!m->v) die("out of memory");
+    memcpy(m->v, a->v[0], a->n[0] * sizeof(Vtx) * !!a->n[0]);
+    if (a->n[1]) memcpy(m->v + a->n[0], a->v[1], a->n[1] * sizeof(Vtx));
+    return m;
+}
+static const char SHADER[] = R"(
+#ifdef VULKAN
+layout(push_constant) uniform Push { vec4 off; };
+#define VID gl_VertexIndex
+#else
+layout(location = 0) uniform vec4 off;
+#define VID gl_VertexID
+#endif
+layout(std140, binding = 0) uniform U {
+    mat4 vp;
+    vec4 right, up, fwd, sky, fog, range, light, tint, sun, dawn, cloud, scr;
+};
+layout(binding = 1) uniform sampler2DArray tex;
+
+#ifdef VERT
+layout(location = 0) in uvec4 a;
+layout(location = 1) in uint t;
+layout(location = 2) in vec4 c;
+layout(location = 0) out vec3 uv;
+layout(location = 1) out vec4 col;
+layout(location = 2) out vec3 pos;
+
+float curve(float l) { return l / (4 - 3 * l); }
+
+void main() {
+    uv = vec3((vec2(t & 1023u, t >> 10 & 1023u) / 32 - 8) / 16, t >> 20);
+    col = c;
+    pos = vec3(0);
+#if defined SKY
+    vec2 p = vec2(VID & 1, VID >> 1) * 4 - 1;
+    pos = fwd.xyz + p.x * right.xyz + p.y * up.xyz;
+    gl_Position = vec4(p, 0, 1);
+#elif defined UI
+    gl_Position = vec4((vec2(a.xy) / 4 / scr.xy * 2 - 1) * vec2(1, -1), 0, 1);
+#else
+    pos = vec3(a.x / 2048. - 8, a.y / 128. - 8, a.z / 2048. - 8) + off.xyz;
+    gl_Position = vp * vec4(pos, 1);
+    vec2 l = vec2(a.w & 255u, a.w >> 8) / 240;
+    vec3 k = vec3(10 / 255.) + light.rgb * curve(l.x) * light.a;
+    k = clamp(k + mix(tint.rgb, vec3(1), .9 * (2 * l.y - 1) * (2 * l.y - 1)) * curve(l.y) * tint.a, 0, 1);
+    float m = max(k.r, max(k.g, k.b)), i = 1 - m;
+    col.rgb *= mix(k, k * ((1 - i * i * i * i) / m), scr.z);
+#endif
+}
+#else
+layout(location = 0) in vec3 uv;
+layout(location = 1) in vec4 col;
+layout(location = 2) in vec3 pos;
+layout(location = 0) out vec4 o;
+
+float ramp(float d, float a, float b) { return clamp((d - a) / (b - a), 0, 1); }
+
+vec3 body(vec3 d, vec2 rot, float size, float layer) {
+    float h = d.y * rot.y - d.x * rot.x;
+    vec2 p = vec2(d.x * rot.y + d.y * rot.x, d.z) / h * 100 / size;
+    if (h <= 0 || max(abs(p.x), abs(p.y)) >= 1) return vec3(0);
+    vec4 s = textureLod(tex, vec3(p.yx * vec2(.5, -.5) + .5, layer), 0);
+    return s.rgb * s.a;
+}
+
+void main() {
+#if defined SKY
+    vec3 d = normalize(pos);
+    vec3 s = mix(sky.rgb, fog.rgb, d.y > 0 ? ramp(16 / d.y, 0, sky.a) : 1);
+    float w = max(dot(d, vec3(dawn.a, 0, 0)), 0), r = length(d.yz) / max(w, 1e-4) / 1.2;
+    s = mix(s, dawn.rgb, clamp(1 - r, 0, 1) * range.w);
+    s += body(d, sun.xy, 30, sun.z) + body(d, -sun.xy, 20, sun.w);
+    float k = cloud.y / d.y;
+    if (k > 0) {
+        ivec2 q = ivec2(floor((cloud.zw + d.xz * k) / 12)) & 255;
+        float e = texelFetch(tex, ivec3(q & 31, int(cloud.x) + (q.y >> 5) * 8 + (q.x >> 5)), 0).a;
+        s = mix(s, vec3(scr.w), step(.04, e) * .8 * (1 - ramp(k, 0, 2048)));
+    }
+    o = vec4(s, 1);
+#elif defined UI
+    o = texture(tex, uv) * col;
+#else
+    o = texture(tex, uv) * col;
+    if (o.a < off.w) discard;
+    float f = max(ramp(length(pos), range.x, range.y), ramp(max(length(pos.xz), abs(pos.y)), fog.a - clamp(fog.a / 10, 4, 64), fog.a));
+    o.rgb = mix(o.rgb, fog.rgb, f);
+#endif
+}
+#endif
+)";
+
+typedef struct { float vp[16], right[4], up[4], fwd[4], sky[4], fog[4], range[4], light[4], tint[4], sun[4], dawn[4], cloud[4], scr[4]; } Uni;
+typedef struct { int block; u32 first, n; float off[3]; } Draw;
+typedef struct { int block; u32 first, n; const Vtx *v; } Upload;
+typedef struct { int layer; const u8 *px; } Patch;
+
+typedef struct {
+    int w, h, nsolid, ntrans, nui, nup, npatch;
+    bool world, vsync;
+    Uni u;
+    const Draw *solid, *trans;
+    const Vtx *ui;
+    const Upload *up;
+    const Patch *patch;
+    u8 *shot;
+} Frame;
+
+typedef struct {
+    const char *name;
+    bool (*init)(GLFWwindow *);
+    void (*draw)(const Frame *);
+    void (*quit)(void);
+} Gpu;
+
+enum { BLOCK_QUADS = 1 << 20, DRAW_QUADS = 1 << 16, BLOCKS_MAX = 32, UPLOAD_MAX = 32 << 20, UI_MAX = 1 << 16 };
+enum { P_SKY, P_SOLID, P_TRANS, P_UI };
+static const char *const PIPE[] = {"#define SKY\n", "", "", "#define UI\n"};
+
+static u32 *quad_indices(void) {
+    u32 *x = xalloc(DRAW_QUADS * 24ul);
+    for (u32 i = 0; i < DRAW_QUADS; i++)
+        for (int k = 0; k < 6; k++) x[i * 6 + k] = i * 4 + "\0\1\2\0\2\3"[k];
+    return x;
+}
+
+static u8 *mip_chain(const u8 *px, size_t off[MIPS]) {
+    static _Thread_local u8 buf[TEX * TEX * 6];
+    memcpy(buf, px, TEX * TEX * 4);
+    off[0] = 0;
+    for (int m = 1; m < MIPS; m++) {
+        int n = TEX >> m;
+        off[m] = off[m - 1] + n * n * 16ul;
+        mip(buf + off[m - 1], buf + off[m], n);
+    }
+    return buf;
+}
+
+static struct {
+    GLFWwindow *win;
+    GLuint prog[4], vao, ibo, dyn, tex, fbo, color, depth, block[BLOCKS_MAX];
+    GLsync busy[3];
+    u8 *map;
+    int w, h, vsync, cur;
+} gl;
+
+enum { DYN_UI = 1024, DYN_SIZE = DYN_UI + UI_MAX * 16 };
+
+static GLuint gl_program(int p) {
+    GLuint g = glCreateProgram();
+    for (int i = 0; i < 2; i++) {
+        const char *src[] = {"#version 460\n", i ? "#define FRAG\n" : "#define VERT\n", PIPE[p], SHADER};
+        GLuint s = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(s, 4, src, nullptr);
+        glCompileShader(s);
+        glAttachShader(g, s);
+        glDeleteShader(s);
+    }
+    glLinkProgram(g);
+    GLint ok;
+    glGetProgramiv(g, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(g, sizeof log, nullptr, log);
+        die("OpenGL shader %d: %s", p, log);
+    }
+    return g;
+}
+
+static void gl_layer(int i, const u8 *px) {
+    size_t off[MIPS];
+    u8 *m = mip_chain(px, off);
+    for (int k = 0; k < MIPS; k++) glTextureSubImage3D(gl.tex, k, 0, 0, i, TEX >> k, TEX >> k, 1, GL_RGBA, GL_UNSIGNED_BYTE, m + off[k]);
+}
+
+static bool gl_init(GLFWwindow *win) {
+    gl.win = win, gl.w = gl.h = 0, gl.vsync = -1;
+    glfwMakeContextCurrent(win);
+    GLint major, minor;
+    glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major * 10 + minor < 46) return false;
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    for (int i = 0; i < 4; i++) gl.prog[i] = gl_program(i);
+    u32 *x = quad_indices();
+    const GLbitfield keep = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glCreateBuffers(1, &gl.ibo), glCreateBuffers(1, &gl.dyn);
+    glNamedBufferStorage(gl.ibo, DRAW_QUADS * 24ul, x, 0);
+    glNamedBufferStorage(gl.dyn, DYN_SIZE * 3, nullptr, keep);
+    gl.map = glMapNamedBufferRange(gl.dyn, 0, DYN_SIZE * 3, keep);
+    free(x);
+    glCreateVertexArrays(1, &gl.vao);
+    glVertexArrayElementBuffer(gl.vao, gl.ibo);
+    glVertexArrayAttribIFormat(gl.vao, 0, 4, GL_UNSIGNED_SHORT, 0);
+    glVertexArrayAttribIFormat(gl.vao, 1, 1, GL_UNSIGNED_INT, 8);
+    glVertexArrayAttribFormat(gl.vao, 2, 4, GL_UNSIGNED_BYTE, GL_TRUE, 12);
+    for (int i = 0; i < 3; i++) glEnableVertexArrayAttrib(gl.vao, i), glVertexArrayAttribBinding(gl.vao, i, 0);
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &gl.tex);
+    glTextureStorage3D(gl.tex, MIPS, GL_RGBA8, TEX, TEX, ntex);
+    glTextureParameteri(gl.tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+    glTextureParameteri(gl.tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (int i = 0; i < ntex; i++) gl_layer(i, texels[i]);
+    glCreateFramebuffers(1, &gl.fbo);
+    return true;
+}
+
+static void gl_chunks(const Draw *d, int n, float cut) {
+    for (int i = 0, last = -1; i < n; i++, d++) {
+        if (d->block != last) glVertexArrayVertexBuffer(gl.vao, 0, gl.block[last = d->block], 0, sizeof(Vtx));
+        glUniform4f(0, d->off[0], d->off[1], d->off[2], cut);
+        for (u32 q = 0; q < d->n; q += DRAW_QUADS)
+            glDrawElementsBaseVertex(GL_TRIANGLES, MIN(d->n - q, DRAW_QUADS) * 6, GL_UNSIGNED_INT, nullptr, (d->first + q) * 4);
+    }
+}
+
+static void gl_draw(const Frame *f) {
+    if (gl.w != f->w || gl.h != f->h) {
+        glDeleteTextures(1, &gl.color), glDeleteTextures(1, &gl.depth);
+        glCreateTextures(GL_TEXTURE_2D, 1, &gl.color), glCreateTextures(GL_TEXTURE_2D, 1, &gl.depth);
+        glTextureStorage2D(gl.color, 1, GL_RGBA8, gl.w = f->w, gl.h = f->h);
+        glTextureStorage2D(gl.depth, 1, GL_DEPTH_COMPONENT32F, f->w, f->h);
+        glNamedFramebufferTexture(gl.fbo, GL_COLOR_ATTACHMENT0, gl.color, 0);
+        glNamedFramebufferTexture(gl.fbo, GL_DEPTH_ATTACHMENT, gl.depth, 0);
+    }
+    if (gl.vsync != f->vsync) glfwSwapInterval(gl.vsync = f->vsync);
+    for (int i = 0; i < f->nup; i++) {
+        const Upload *u = f->up + i;
+        if (!gl.block[u->block]) {
+            glCreateBuffers(1, gl.block + u->block);
+            glNamedBufferStorage(gl.block[u->block], BLOCK_QUADS * 4 * sizeof(Vtx), nullptr, GL_DYNAMIC_STORAGE_BIT);
+        }
+        glNamedBufferSubData(gl.block[u->block], u->first * 4 * sizeof(Vtx), u->n * 4 * sizeof(Vtx), u->v);
+    }
+    for (int i = 0; i < f->npatch; i++) gl_layer(f->patch[i].layer, f->patch[i].px);
+    int at = gl.cur * DYN_SIZE;
+    if (gl.busy[gl.cur]) glClientWaitSync(gl.busy[gl.cur], GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_MAX), glDeleteSync(gl.busy[gl.cur]);
+    memcpy(gl.map + at, &f->u, sizeof f->u);
+    memcpy(gl.map + at + DYN_UI, f->ui, f->nui * sizeof(Vtx));
+    glBindFramebuffer(GL_FRAMEBUFFER, gl.fbo);
+    glViewport(0, 0, f->w, f->h);
+    glDepthMask(GL_TRUE);
+    glClearNamedFramebufferfv(gl.fbo, GL_COLOR, 0, (float[]){.118f, .118f, .18f, 1});
+    glClearNamedFramebufferfv(gl.fbo, GL_DEPTH, 0, (float[]){0});
+    glBindVertexArray(gl.vao);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, gl.dyn, at, sizeof f->u);
+    glBindTextureUnit(1, gl.tex);
+    glDepthFunc(GL_GEQUAL);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST), glDisable(GL_CULL_FACE);
+    glVertexArrayVertexBuffer(gl.vao, 0, gl.dyn, at + DYN_UI, sizeof(Vtx));
+    if (f->world) {
+        glUseProgram(gl.prog[P_SKY]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glEnable(GL_DEPTH_TEST), glEnable(GL_CULL_FACE);
+        glUseProgram(gl.prog[P_SOLID]);
+        gl_chunks(f->solid, f->nsolid, .5f);
+        glEnable(GL_BLEND), glDepthMask(GL_FALSE);
+        glUseProgram(gl.prog[P_TRANS]);
+        gl_chunks(f->trans, f->ntrans, .01f);
+        glDisable(GL_DEPTH_TEST), glDisable(GL_CULL_FACE);
+    }
+    glEnable(GL_BLEND);
+    glUseProgram(gl.prog[P_UI]);
+    glVertexArrayVertexBuffer(gl.vao, 0, gl.dyn, at + DYN_UI, sizeof(Vtx));
+    glDrawElements(GL_TRIANGLES, f->nui / 4 * 6, GL_UNSIGNED_INT, nullptr);
+    if (f->shot) {
+        u8 *row = xalloc(f->w * f->h * 4ul);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, f->w, f->h, GL_RGBA, GL_UNSIGNED_BYTE, row);
+        for (int y = 0; y < f->h; y++) memcpy(f->shot + y * f->w * 4ul, row + (f->h - 1 - y) * f->w * 4ul, f->w * 4ul);
+        free(row);
+    }
+    glBlitNamedFramebuffer(gl.fbo, 0, 0, 0, f->w, f->h, 0, 0, f->w, f->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl.busy[gl.cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.cur = (gl.cur + 1) % 3;
+    glfwSwapBuffers(gl.win);
+}
+
+static void gl_quit(void) {
+    glfwMakeContextCurrent(nullptr);
+    memset(&gl, 0, sizeof gl);
+}
+
+static const Gpu GL = {"OpenGL", gl_init, gl_draw, gl_quit};
+
+#ifdef WHISKER_VULKAN
+enum { FRAMES = 2, SWAP_MAX = 8, UBO_AT = 0, UI_AT = 1024, STAGE_AT = UI_AT + UI_MAX * 16, STAGE_SIZE = STAGE_AT + UPLOAD_MAX + (4 << 20) };
+
+typedef struct {
+    VkImage img;
+    VkImageView view;
+    VkDeviceMemory mem;
+} Img;
+
+typedef struct {
+    VkBuffer b;
+    VkDeviceMemory mem;
+    u8 *map;
+} Buf;
+
+static struct {
+    GLFWwindow *win;
+    VkInstance inst;
+    VkSurfaceKHR surf;
+    VkPhysicalDevice phys;
+    VkDevice dev;
+    VkQueue queue;
+    u32 family;
+    VkSwapchainKHR swap;
+    VkImage images[SWAP_MAX];
+    VkSemaphore done[SWAP_MAX];
+    VkSurfaceFormatKHR format;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipe[4];
+    VkDescriptorPool dpool;
+    VkSampler sampler;
+    VkCommandPool pool;
+    struct {
+        VkCommandBuffer cmd;
+        VkFence fence;
+        VkSemaphore ready;
+        VkDescriptorSet set;
+        Buf buf;
+    } fr[FRAMES];
+    Buf ibo, block[BLOCKS_MAX];
+    Img tex, color, depth;
+    int cur, w, h, vsync;
+} vk;
+
+static void vk_ok(VkResult r, const char *what) {
+    if (r < 0) die("Vulkan: %s failed (%d)", what, r);
+}
+
+static u32 vk_memory(u32 bits, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties p;
+    vkGetPhysicalDeviceMemoryProperties(vk.phys, &p);
+    for (u32 i = 0; i < p.memoryTypeCount; i++)
+        if (bits >> i & 1 && (p.memoryTypes[i].propertyFlags & want) == want) return i;
+    die("Vulkan: no suitable memory");
+}
+
+static Buf vk_buffer(size_t n, VkBufferUsageFlags use, bool host) {
+    Buf b = {};
+    vk_ok(vkCreateBuffer(vk.dev, &(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = use}, nullptr, &b.b), "buffer");
+    VkMemoryRequirements r;
+    vkGetBufferMemoryRequirements(vk.dev, b.b, &r);
+    VkMemoryPropertyFlags f = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    vk_ok(vkAllocateMemory(vk.dev, &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = vk_memory(r.memoryTypeBits, f)}, nullptr, &b.mem), "allocation");
+    vk_ok(vkBindBufferMemory(vk.dev, b.b, b.mem, 0), "bind");
+    if (host) vk_ok(vkMapMemory(vk.dev, b.mem, 0, n, 0, (void **)&b.map), "map");
+    return b;
+}
+
+static Img vk_image(int w, int h, int layers, int mips, VkFormat f, VkImageUsageFlags use) {
+    Img m = {};
+    VkImageAspectFlags as = f == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    vk_ok(vkCreateImage(vk.dev, &(VkImageCreateInfo){VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {w, h, 1}, .mipLevels = mips, .arrayLayers = layers, .samples = 1, .usage = use}, nullptr, &m.img), "image");
+    VkMemoryRequirements r;
+    vkGetImageMemoryRequirements(vk.dev, m.img, &r);
+    vk_ok(vkAllocateMemory(vk.dev, &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = vk_memory(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)}, nullptr, &m.mem), "allocation");
+    vk_ok(vkBindImageMemory(vk.dev, m.img, m.mem, 0), "bind");
+    vk_ok(vkCreateImageView(vk.dev, &(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = m.img, .viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, .format = f, .subresourceRange = {as, 0, mips, 0, layers}}, nullptr, &m.view), "view");
+    return m;
+}
+
+static void vk_free_image(Img *m) {
+    vkDestroyImageView(vk.dev, m->view, nullptr), vkDestroyImage(vk.dev, m->img, nullptr), vkFreeMemory(vk.dev, m->mem, nullptr);
+    *m = (Img){};
+}
+
+static void vk_free_buffer(Buf *b) {
+    vkDestroyBuffer(vk.dev, b->b, nullptr), vkFreeMemory(vk.dev, b->mem, nullptr);
+    *b = (Buf){};
+}
+
+static void vk_barrier(VkCommandBuffer c, VkImage img, VkImageAspectFlags as, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img,
+                               .subresourceRange = {as, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    vkCmdPipelineBarrier2(c, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+}
+
+static void vk_sync(VkCommandBuffer c) {
+    VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier2(c, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b});
+}
+
+static VkPipeline vk_pipeline(shaderc_compiler_t sc, int p) {
+    VkShaderModule m[2];
+    for (int i = 0; i < 2; i++) {
+        char *src = fmt("#version 460\n%s%s%s", i ? "#define FRAG\n" : "#define VERT\n", PIPE[p], SHADER);
+        shaderc_compile_options_t o = shaderc_compile_options_initialize();
+        shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+        shaderc_compile_options_set_optimization_level(o, shaderc_optimization_level_performance);
+        shaderc_compilation_result_t r = shaderc_compile_into_spv(sc, src, strlen(src), i ? shaderc_fragment_shader : shaderc_vertex_shader, "whisker", "main", o);
+        if (shaderc_result_get_compilation_status(r)) die("Vulkan shader %d: %s", p, shaderc_result_get_error_message(r));
+        vk_ok(vkCreateShaderModule(vk.dev, &(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = shaderc_result_get_length(r), .pCode = (const u32 *)shaderc_result_get_bytes(r)}, nullptr, m + i), "shader");
+        shaderc_result_release(r), shaderc_compile_options_release(o), free(src);
+    }
+    bool mesh = p == P_SOLID || p == P_TRANS;
+    VkFormat color = VK_FORMAT_R8G8B8A8_UNORM;
+    VkVertexInputAttributeDescription at[] = {{0, 0, VK_FORMAT_R16G16B16A16_UINT, 0}, {1, 0, VK_FORMAT_R32_UINT, 8}, {2, 0, VK_FORMAT_R8G8B8A8_UNORM, 12}};
+    VkGraphicsPipelineCreateInfo ci = {
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &(VkPipelineRenderingCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &color, .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT},
+        .stageCount = 2,
+        .pStages = (VkPipelineShaderStageCreateInfo[]){{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m[0], .pName = "main"}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m[1], .pName = "main"}},
+        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &(VkVertexInputBindingDescription){0, sizeof(Vtx), VK_VERTEX_INPUT_RATE_VERTEX}, .vertexAttributeDescriptionCount = 3, .pVertexAttributeDescriptions = at},
+        .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
+        .pViewportState = &(VkPipelineViewportStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1},
+        .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = mesh ? VK_CULL_MODE_BACK_BIT : 0, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1},
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = 1},
+        .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = mesh, .depthWriteEnable = p == P_SOLID, .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL},
+        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &(VkPipelineColorBlendAttachmentState){p == P_TRANS || p == P_UI, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 15}},
+        .pDynamicState = &(VkPipelineDynamicStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = (VkDynamicState[]){VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}},
+        .layout = vk.layout};
+    VkPipeline out;
+    vk_ok(vkCreateGraphicsPipelines(vk.dev, nullptr, 1, &ci, nullptr, &out), "pipeline");
+    vkDestroyShaderModule(vk.dev, m[0], nullptr), vkDestroyShaderModule(vk.dev, m[1], nullptr);
+    return out;
+}
+
+static void vk_drop_swapchain(void) {
+    for (int i = 0; i < SWAP_MAX; i++) vkDestroySemaphore(vk.dev, vk.done[i], nullptr), vk.done[i] = nullptr;
+    if (vk.swap) vkDestroySwapchainKHR(vk.dev, vk.swap, nullptr);
+    vk.swap = nullptr;
+    if (vk.color.img) vk_free_image(&vk.color), vk_free_image(&vk.depth);
+}
+
+static bool vk_swapchain(int w, int h, bool vsync) {
+    vkDeviceWaitIdle(vk.dev);
+    vk_drop_swapchain();
+    if (vk.win) {
+        VkSurfaceCapabilitiesKHR cap;
+        vk_ok(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surf, &cap), "surface query");
+        VkPresentModeKHR modes[16], mode = VK_PRESENT_MODE_FIFO_KHR;
+        u32 n = LEN(modes);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(vk.phys, vk.surf, &n, modes);
+        for (u32 i = 0; i < n && !vsync; i++)
+            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR || (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR && mode == VK_PRESENT_MODE_FIFO_KHR)) mode = modes[i];
+        VkExtent2D e = cap.currentExtent.width != UINT32_MAX ? cap.currentExtent : (VkExtent2D){CLAMP((u32)w, cap.minImageExtent.width, cap.maxImageExtent.width), CLAMP((u32)h, cap.minImageExtent.height, cap.maxImageExtent.height)};
+        if (!e.width || !e.height) return false;
+        w = e.width, h = e.height;
+        u32 want = MAX(cap.minImageCount + 1, 3);
+        if (cap.maxImageCount) want = MIN(want, cap.maxImageCount);
+        vk_ok(vkCreateSwapchainKHR(vk.dev, &(VkSwapchainCreateInfoKHR){VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = vk.surf, .minImageCount = want, .imageFormat = vk.format.format, .imageColorSpace = vk.format.colorSpace, .imageExtent = e, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = cap.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = true}, nullptr, &vk.swap), "swapchain");
+        n = 0;
+        vkGetSwapchainImagesKHR(vk.dev, vk.swap, &n, nullptr);
+        if (n > SWAP_MAX) die("Vulkan: too many swapchain images");
+        vkGetSwapchainImagesKHR(vk.dev, vk.swap, &n, vk.images);
+        for (u32 i = 0; i < n; i++) vk_ok(vkCreateSemaphore(vk.dev, &(VkSemaphoreCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, nullptr, vk.done + i), "semaphore");
+    }
+    vk.color = vk_image(w, h, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    vk.depth = vk_image(w, h, 1, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    vk.w = w, vk.h = h, vk.vsync = vsync;
+    return true;
+}
+
+static void vk_begin(VkCommandBuffer c) {
+    vk_ok(vkResetCommandBuffer(c, 0), "reset");
+    vk_ok(vkBeginCommandBuffer(c, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}), "begin");
+}
+
+static void vk_layer(VkCommandBuffer c, Buf *b, size_t *at, int layer, const u8 *px) {
+    size_t off[MIPS];
+    const u8 *m = mip_chain(px, off);
+    VkBufferImageCopy r[MIPS];
+    memcpy(b->map + *at, m, sizeof(u8[TEX * TEX * 6]));
+    for (int k = 0; k < MIPS; k++) r[k] = (VkBufferImageCopy){.bufferOffset = *at + off[k], .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, k, layer, 1}, .imageExtent = {TEX >> k, TEX >> k, 1}};
+    vkCmdCopyBufferToImage(c, b->b, vk.tex.img, VK_IMAGE_LAYOUT_GENERAL, MIPS, r);
+    *at += TEX * TEX * 6;
+}
+
+static bool vk_init(GLFWwindow *win) {
+    memset(&vk, 0, sizeof vk);
+    vk.win = win;
+    u32 n = 0;
+    const char **ext = win ? glfwGetRequiredInstanceExtensions(&n) : nullptr, *layer = "VK_LAYER_KHRONOS_validation";
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Whisker", .apiVersion = VK_API_VERSION_1_3};
+    if (vkCreateInstance(&(VkInstanceCreateInfo){VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledLayerCount = getenv("WHISKER_VALIDATE") != nullptr, .ppEnabledLayerNames = &layer, .enabledExtensionCount = n, .ppEnabledExtensionNames = ext}, nullptr, &vk.inst)) return false;
+    if (win && glfwCreateWindowSurface(vk.inst, win, nullptr, &vk.surf)) return false;
+    VkPhysicalDevice list[16];
+    n = LEN(list);
+    vkEnumeratePhysicalDevices(vk.inst, &n, list);
+    for (u32 i = 0, best = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        VkQueueFamilyProperties q[16];
+        VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        vkGetPhysicalDeviceProperties(list[i], &p);
+        if (p.apiVersion < VK_API_VERSION_1_3) continue;
+        vkGetPhysicalDeviceFeatures2(list[i], &(VkPhysicalDeviceFeatures2){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13});
+        u32 nq = LEN(q), score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        vkGetPhysicalDeviceQueueFamilyProperties(list[i], &nq, q);
+        for (u32 k = 0; k < nq && f13.dynamicRendering && f13.synchronization2 && p.limits.maxImageArrayLayers >= (u32)ntex; k++) {
+            VkBool32 show = !win;
+            if (win) vkGetPhysicalDeviceSurfaceSupportKHR(list[i], k, vk.surf, &show);
+            if (show && q[k].queueFlags & VK_QUEUE_GRAPHICS_BIT && score > best) best = score, vk.phys = list[i], vk.family = k;
+        }
+    }
+    if (!vk.phys) return false;
+    if (win) {
+        VkSurfaceFormatKHR f[64];
+        n = LEN(f);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, vk.surf, &n, f);
+        if (!n) return false;
+        vk.format = f[0];
+        for (u32 i = 0; i < n; i++)
+            if ((f[i].format == VK_FORMAT_B8G8R8A8_UNORM || f[i].format == VK_FORMAT_R8G8B8A8_UNORM) && f[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) vk.format = f[i];
+    }
+    VkPhysicalDeviceVulkan13Features on = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = true, .synchronization2 = true};
+    if (vkCreateDevice(vk.phys, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &on, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.family, .queueCount = 1, .pQueuePriorities = &(float){1}}, .enabledExtensionCount = win != nullptr, .ppEnabledExtensionNames = &(const char *){VK_KHR_SWAPCHAIN_EXTENSION_NAME}}, nullptr, &vk.dev)) return false;
+    vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);
+    vk_ok(vkCreateCommandPool(vk.dev, &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk.family}, nullptr, &vk.pool), "command pool");
+    vk_ok(vkCreateSampler(vk.dev, &(VkSamplerCreateInfo){VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .maxLod = VK_LOD_CLAMP_NONE}, nullptr, &vk.sampler), "sampler");
+    vk_ok(vkCreateDescriptorSetLayout(vk.dev, &(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = (VkDescriptorSetLayoutBinding[]){{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL_GRAPHICS}}}, nullptr, &vk.set_layout), "set layout");
+    vk_ok(vkCreatePipelineLayout(vk.dev, &(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &vk.set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_ALL_GRAPHICS, 0, 16}}, nullptr, &vk.layout), "pipeline layout");
+    vk_ok(vkCreateDescriptorPool(vk.dev, &(VkDescriptorPoolCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FRAMES, .poolSizeCount = 2, .pPoolSizes = (VkDescriptorPoolSize[]){{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, FRAMES}}}, nullptr, &vk.dpool), "descriptor pool");
+    shaderc_compiler_t sc = shaderc_compiler_initialize();
+    for (int i = 0; i < 4; i++) vk.pipe[i] = vk_pipeline(sc, i);
+    shaderc_compiler_release(sc);
+    vk.tex = vk_image(TEX, TEX, ntex, MIPS, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    for (int i = 0; i < FRAMES; i++) {
+        typeof(vk.fr[0]) *f = vk.fr + i;
+        vk_ok(vkAllocateCommandBuffers(vk.dev, &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk.pool, .commandBufferCount = 1}, &f->cmd), "command buffer");
+        vk_ok(vkCreateFence(vk.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}, nullptr, &f->fence), "fence");
+        vk_ok(vkCreateSemaphore(vk.dev, &(VkSemaphoreCreateInfo){VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, nullptr, &f->ready), "semaphore");
+        vk_ok(vkAllocateDescriptorSets(vk.dev, &(VkDescriptorSetAllocateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = vk.dpool, .descriptorSetCount = 1, .pSetLayouts = &vk.set_layout}, &f->set), "descriptor set");
+        f->buf = vk_buffer(STAGE_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+        VkDescriptorBufferInfo bi = {f->buf.b, UBO_AT, sizeof(Uni)};
+        VkDescriptorImageInfo ii = {vk.sampler, vk.tex.view, VK_IMAGE_LAYOUT_GENERAL};
+        vkUpdateDescriptorSets(vk.dev, 2, (VkWriteDescriptorSet[]){{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii}}, 0, nullptr);
+    }
+    VkCommandBuffer c = vk.fr[0].cmd;
+    size_t at = 0, idx = DRAW_QUADS * 24ul;
+    vk_begin(c);
+    vk_barrier(c, vk.tex.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    for (int i = 0; i < ntex; i++) vk_layer(c, &vk.fr[0].buf, &at, i, texels[i]);
+    u32 *x = quad_indices();
+    vk.ibo = vk_buffer(idx, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    memcpy(vk.fr[0].buf.map + at, x, idx);
+    free(x);
+    vkCmdCopyBuffer(c, vk.fr[0].buf.b, vk.ibo.b, 1, &(VkBufferCopy){at, 0, idx});
+    vk_sync(c);
+    vk_ok(vkEndCommandBuffer(c), "end");
+    vk_ok(vkQueueSubmit(vk.queue, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c}, nullptr), "submit");
+    vk_ok(vkQueueWaitIdle(vk.queue), "wait");
+    return true;
+}
+
+static void vk_chunks(VkCommandBuffer c, const Draw *d, int n, float cut) {
+    for (int i = 0, last = -1; i < n; i++, d++) {
+        if (d->block != last) vkCmdBindVertexBuffers(c, 0, 1, &vk.block[last = d->block].b, &(VkDeviceSize){0});
+        vkCmdPushConstants(c, vk.layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, 16, (float[]){d->off[0], d->off[1], d->off[2], cut});
+        for (u32 q = 0; q < d->n; q += DRAW_QUADS) vkCmdDrawIndexed(c, MIN(d->n - q, DRAW_QUADS) * 6, 1, 0, (d->first + q) * 4, 0);
+    }
+}
+
+static void vk_draw(const Frame *f) {
+    typeof(vk.fr[0]) *r = vk.fr + vk.cur;
+    VkCommandBuffer c = r->cmd;
+    vk_ok(vkWaitForFences(vk.dev, 1, &r->fence, true, UINT64_MAX), "wait");
+    if ((vk.w != f->w || vk.h != f->h || vk.vsync != f->vsync || !vk.color.img) && !vk_swapchain(f->w, f->h, f->vsync)) return;
+    u32 img = 0;
+    if (vk.win) {
+        VkResult q = vkAcquireNextImageKHR(vk.dev, vk.swap, UINT64_MAX, r->ready, nullptr, &img);
+        if (q == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (!vk_swapchain(f->w, f->h, f->vsync)) return;
+            q = vkAcquireNextImageKHR(vk.dev, vk.swap, UINT64_MAX, r->ready, nullptr, &img);
+        }
+        vk_ok(q, "acquire");
+    }
+    vk_ok(vkResetFences(vk.dev, 1, &r->fence), "reset");
+    vk_begin(c);
+    memcpy(r->buf.map + UBO_AT, &f->u, sizeof f->u);
+    memcpy(r->buf.map + UI_AT, f->ui, f->nui * sizeof(Vtx));
+    size_t at = STAGE_AT;
+    vk_sync(c);
+    for (int i = 0; i < f->nup; i++) {
+        const Upload *u = f->up + i;
+        Buf *b = vk.block + u->block;
+        size_t n = u->n * 4ul * sizeof(Vtx);
+        if (!b->b) *b = vk_buffer(BLOCK_QUADS * 4ul * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+        memcpy(r->buf.map + at, u->v, n);
+        vkCmdCopyBuffer(c, r->buf.b, b->b, 1, &(VkBufferCopy){at, u->first * 4ul * sizeof(Vtx), n});
+        at += n;
+    }
+    for (int i = 0; i < f->npatch; i++) vk_layer(c, &r->buf, &at, f->patch[i].layer, f->patch[i].px);
+    vk_sync(c);
+    vk_barrier(c, vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier(c, vk.depth.img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkExtent2D e = {vk.w, vk.h};
+    vkCmdBeginRendering(c, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, e}, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &(VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = vk.color.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.color.float32 = {.118f, .118f, .18f, 1}},
+        .pDepthAttachment = &(VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = vk.depth.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE}});
+    vkCmdSetViewport(c, 0, 1, &(VkViewport){0, vk.h, vk.w, -vk.h, 0, 1});
+    vkCmdSetScissor(c, 0, 1, &(VkRect2D){{0, 0}, e});
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.layout, 0, 1, &r->set, 0, nullptr);
+    vkCmdBindIndexBuffer(c, vk.ibo.b, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdBindVertexBuffers(c, 0, 1, &r->buf.b, &(VkDeviceSize){UI_AT});
+    if (f->world) {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipe[P_SKY]);
+        vkCmdDraw(c, 3, 1, 0, 0);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipe[P_SOLID]);
+        vk_chunks(c, f->solid, f->nsolid, .5f);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipe[P_TRANS]);
+        vk_chunks(c, f->trans, f->ntrans, .01f);
+    }
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipe[P_UI]);
+    vkCmdBindVertexBuffers(c, 0, 1, &r->buf.b, &(VkDeviceSize){UI_AT});
+    if (f->nui) vkCmdDrawIndexed(c, f->nui / 4 * 6, 1, 0, 0, 0);
+    vkCmdEndRendering(c);
+    vk_sync(c);
+    Buf shot = {};
+    if (f->shot) {
+        shot = vk_buffer(vk.w * vk.h * 4ul, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        vkCmdCopyImageToBuffer(c, vk.color.img, VK_IMAGE_LAYOUT_GENERAL, shot.b, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {vk.w, vk.h, 1}});
+    }
+    if (vk.win) {
+        vk_barrier(c, vk.images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{}, {vk.w, vk.h, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{}, {vk.w, vk.h, 1}}};
+        vkCmdBlitImage(c, vk.color.img, VK_IMAGE_LAYOUT_GENERAL, vk.images[img], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        vk_barrier(c, vk.images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+    vk_ok(vkEndCommandBuffer(c), "end");
+    int s = vk.win != nullptr;
+    vk_ok(vkQueueSubmit(vk.queue, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = s, .pWaitSemaphores = &r->ready, .pWaitDstStageMask = &(VkPipelineStageFlags){VK_PIPELINE_STAGE_ALL_COMMANDS_BIT}, .commandBufferCount = 1, .pCommandBuffers = &c, .signalSemaphoreCount = s, .pSignalSemaphores = vk.done + img}, r->fence), "submit");
+    if (f->shot) {
+        vk_ok(vkQueueWaitIdle(vk.queue), "wait");
+        memcpy(f->shot, shot.map, f->w * f->h * 4ul);
+        vk_free_buffer(&shot);
+    }
+    if (vk.win) {
+        VkResult q = vkQueuePresentKHR(vk.queue, &(VkPresentInfoKHR){VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = vk.done + img, .swapchainCount = 1, .pSwapchains = &vk.swap, .pImageIndices = &img});
+        if (q == VK_ERROR_OUT_OF_DATE_KHR) vk.w = 0;
+        else vk_ok(q, "present");
+    }
+    vk.cur = (vk.cur + 1) % FRAMES;
+}
+
+static void vk_quit(void) {
+    if (vk.dev) {
+        vkDeviceWaitIdle(vk.dev);
+        vk_drop_swapchain();
+        for (int i = 0; i < 4; i++) vkDestroyPipeline(vk.dev, vk.pipe[i], nullptr);
+        for (int i = 0; i < FRAMES; i++) vkDestroyFence(vk.dev, vk.fr[i].fence, nullptr), vkDestroySemaphore(vk.dev, vk.fr[i].ready, nullptr), vk_free_buffer(&vk.fr[i].buf);
+        for (int i = 0; i < BLOCKS_MAX; i++) vk_free_buffer(vk.block + i);
+        vk_free_buffer(&vk.ibo), vk_free_image(&vk.tex);
+        vkDestroySampler(vk.dev, vk.sampler, nullptr), vkDestroyDescriptorPool(vk.dev, vk.dpool, nullptr), vkDestroyPipelineLayout(vk.dev, vk.layout, nullptr);
+        vkDestroyDescriptorSetLayout(vk.dev, vk.set_layout, nullptr), vkDestroyCommandPool(vk.dev, vk.pool, nullptr), vkDestroyDevice(vk.dev, nullptr);
+    }
+    if (vk.surf) vkDestroySurfaceKHR(vk.inst, vk.surf, nullptr);
+    if (vk.inst) vkDestroyInstance(vk.inst, nullptr);
+    memset(&vk, 0, sizeof vk);
+}
+
+static const Gpu VULKAN = {"Vulkan", vk_init, vk_draw, vk_quit};
+#endif
+
+enum { GRID = 64, RD_MAX = 24 };
+
+typedef struct {
+    Job j;
+    void *next;
+    int cx, cz, ver;
+    Chunk *nb[9], *out;
+    Mesh *mesh;
+} Task;
+
+typedef struct {
+    int cx, cz, ver, sent, block, ntrans, nsolid, top;
+    u32 first;
+    bool live, gen, busy, edited;
+    Chunk *c;
+} Slot;
+
+static struct {
+    Slot s[GRID * GRID];
+    _Atomic(Task *) done;
+    atomic_int flying;
+    int ring[(2 * RD_MAX + 3) * (2 * RD_MAX + 3)][2], nring, rd, seen;
+    Mesh *up[256];
+    int nup;
+    char dir[600];
+    bool open;
+} world;
+
+static struct {
+    struct { u32 at, n; } f[4096];
+    int n;
+    bool used;
+} heap[BLOCKS_MAX];
+
+static bool heap_take(u32 n, int *block, u32 *at) {
+    for (int b = 0; b < BLOCKS_MAX; b++) {
+        if (!heap[b].used) heap[b].used = true, heap[b].n = 1, heap[b].f[0].at = 0, heap[b].f[0].n = BLOCK_QUADS;
+        for (int i = 0; i < heap[b].n; i++) {
+            if (heap[b].f[i].n < n) continue;
+            *block = b, *at = heap[b].f[i].at;
+            heap[b].f[i].at += n;
+            if (!(heap[b].f[i].n -= n)) memmove(heap[b].f + i, heap[b].f + i + 1, (--heap[b].n - i) * sizeof *heap[b].f);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void heap_give(int b, u32 at, u32 n) {
+    typeof(&heap[b].f[0]) f = heap[b].f;
+    int i = 0;
+    while (i < heap[b].n && f[i].at < at) i++;
+    bool lo = i && f[i - 1].at + f[i - 1].n == at, hi = i < heap[b].n && at + n == f[i].at;
+    if (lo && hi) f[i - 1].n += n + f[i].n, memmove(f + i, f + i + 1, (--heap[b].n - i) * sizeof *f);
+    else if (lo) f[i - 1].n += n;
+    else if (hi) f[i].at = at, f[i].n += n;
+    else {
+        if (heap[b].n == LEN(heap[b].f)) die("mesh memory is too fragmented");
+        memmove(f + i + 1, f + i, (heap[b].n++ - i) * sizeof *f);
+        f[i].at = at, f[i].n = n;
+    }
+}
+
+static Slot *slot(int cx, int cz) { return world.s + ((cz & (GRID - 1)) * GRID | (cx & (GRID - 1))); }
+
+static Chunk *chunk_at(int cx, int cz) {
+    Slot *s = slot(cx, cz);
+    return s->live && s->cx == cx && s->cz == cz ? s->c : nullptr;
+}
+
+static int get_block(int x, int y, int z) {
+    Chunk *c = chunk_at(x >> 4, z >> 4);
+    return c ? at(c, x & 15, y, z & 15) : -1;
+}
+
+static char *chunk_path(int cx, int cz) { return fmt("%s/%d.%d.chunk", world.dir, cx, cz); }
+
+static bool write_file(const char *path, const void *d, size_t n) {
+    char *t = fmt("%s.part", path);
+    FILE *f = fopen(t, "wb");
+    bool ok = f && fwrite(d, 1, n, f) == n && !fflush(f) && !fsync(fileno(f));
+    if (f) ok &= !fclose(f);
+    ok = ok && !rename(t, path);
+    if (!ok) fprintf(stderr, "whisker: cannot save %s: %s\n", path, strerror(errno));
+    free(t);
+    return ok;
+}
+
+static void chunk_save(Slot *s) {
+    if (!s->edited || !s->c) return;
+    char *p = chunk_path(s->cx, s->cz);
+    s->edited = !write_file(p, s->c, sizeof *s->c + s->c->top * 512ul);
+    free(p);
+}
+
+static Chunk *chunk_load(int cx, int cz) {
+    char *p = chunk_path(cx, cz);
+    size_t n;
+    Chunk *c = (Chunk *)slurp(p, &n);
+    free(p);
+    if (!c) return nullptr;
+    bool ok = n >= sizeof *c && c->cx == cx && c->cz == cz && c->top >= 0 && c->top <= HEIGHT && n == sizeof *c + c->top * 512ul;
+    for (int i = 0; ok && i < c->top * 256; i++) ok = c->b[i] < nstates;
+    for (int i = 0; ok && i < 256; i++) ok = c->biome[i] < W.nbiome;
+    if (!ok) {
+        fprintf(stderr, "whisker: chunk %d,%d is damaged and was generated again\n", cx, cz);
+        return free(c), nullptr;
+    }
+    atomic_init(&c->refs, 1);
+    return c;
+}
+
+static void finish(Task *t) {
+    Task *h = atomic_load(&world.done);
+    do t->next = h;
+    while (!atomic_compare_exchange_weak(&world.done, &h, t));
+}
+
+static void gen_run(Job *j) {
+    Task *t = (Task *)j;
+    if (!(t->out = chunk_load(t->cx, t->cz))) t->out = generate(t->cx, t->cz);
+    finish(t);
+}
+
+static void mesh_run(Job *j) {
+    Task *t = (Task *)j;
+    t->mesh = mesh_build(t->nb);
+    for (int i = 0; i < 9; i++) chunk_drop(t->nb[i]);
+    finish(t);
+}
+
+static void slot_unmesh(Slot *s) {
+    if (s->nsolid + s->ntrans) heap_give(s->block, s->first, s->nsolid + s->ntrans);
+    s->nsolid = s->ntrans = 0;
+}
+
+static void slot_free(Slot *s) {
+    if (!s->live) return;
+    chunk_save(s);
+    slot_unmesh(s);
+    chunk_drop(s->c);
+    *s = (Slot){};
+}
+
+static void world_drain(void) {
+    for (Task *t = atomic_exchange(&world.done, nullptr), *n; t; t = n) {
+        n = t->next;
+        atomic_fetch_sub(&world.flying, 1);
+        Slot *s = slot(t->cx, t->cz);
+        bool mine = s->live && s->cx == t->cx && s->cz == t->cz;
+        if (t->out) {
+            if (mine && !s->c) s->c = t->out, s->gen = false, s->ver++;
+            else chunk_drop(t->out);
+        } else if (mine && world.nup < LEN(world.up)) s->busy = false, world.up[world.nup++] = t->mesh, t->mesh = nullptr;
+        else if (mine) s->busy = false, s->sent = 0;
+        if (t->mesh) free(t->mesh->v), free(t->mesh);
+        free(t);
+    }
+}
+
+static void world_stream(int px, int pz) {
+    int cx = px >> 4, cz = pz >> 4, r = world.rd, limit = pool.n * 3;
+    for (int i = 0; i < GRID * GRID; i++) {
+        Slot *s = world.s + i;
+        if (s->live && MAX(abs(s->cx - cx), abs(s->cz - cz)) > r + 2) slot_free(s);
+    }
+    for (int i = 0; i < world.nring && atomic_load(&world.flying) < limit; i++) {
+        int x = cx + world.ring[i][0], z = cz + world.ring[i][1];
+        Slot *s = slot(x, z);
+        if (!s->live) {
+            *s = (Slot){.cx = x, .cz = z, .live = true, .gen = true};
+            Task *t = xalloc(sizeof *t);
+            t->j.run = gen_run, t->cx = x, t->cz = z;
+            atomic_fetch_add(&world.flying, 1);
+            submit(&t->j);
+        } else if (s->c && !s->busy && s->sent != s->ver && MAX(abs(x - cx), abs(z - cz)) <= r) {
+            Chunk *nb[9];
+            bool all = true;
+            for (int k = 0; k < 9; k++) all &= (nb[k] = chunk_at(x + k % 3 - 1, z + k / 3 - 1)) != nullptr;
+            if (!all) continue;
+            Task *t = xalloc(sizeof *t);
+            t->j.run = mesh_run, t->cx = x, t->cz = z;
+            for (int k = 0; k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
+            s->busy = true, s->sent = s->ver;
+            atomic_fetch_add(&world.flying, 1);
+            submit(&t->j);
+        }
+    }
+}
+
+static int world_uploads(Upload *out) {
+    size_t bytes = 0;
+    int n = 0, k = 0;
+    for (; k < world.nup; k++) {
+        Mesh *m = world.up[k];
+        Slot *s = slot(m->cx, m->cz);
+        u32 q = (m->nsolid + m->ntrans) / 4;
+        if (bytes + q * 64ul > UPLOAD_MAX && bytes) break;
+        if (s->live && s->cx == m->cx && s->cz == m->cz) {
+            slot_unmesh(s);
+            s->top = m->top;
+            if (q && q * 64ul <= UPLOAD_MAX && heap_take(q, &s->block, &s->first)) {
+                s->nsolid = m->nsolid / 4, s->ntrans = m->ntrans / 4;
+                out[n++] = (Upload){s->block, s->first, q, m->v};
+                bytes += q * 64ul;
+            } else if (q) die("out of mesh memory, lower the render distance");
+        }
+    }
+    return world.seen = k, n;
+}
+
+static void world_uploaded(void) {
+    for (int i = 0; i < world.seen; i++) free(world.up[i]->v), free(world.up[i]);
+    memmove(world.up, world.up + world.seen, (world.nup -= world.seen) * sizeof *world.up);
+    world.seen = 0;
+}
+
+static void set_block(int x, int y, int z, int st) {
+    Slot *s = slot(x >> 4, z >> 4);
+    if ((unsigned)(y - MINY) >= HEIGHT || !chunk_at(x >> 4, z >> 4)) return;
+    int top = MAX(s->c->top, y - MINY + 1), i = (z & 15) << 4 | (x & 15);
+    Chunk *c = xalloc(sizeof *c + top * 512ul);
+    memcpy(c, s->c, sizeof *c + s->c->top * 512ul);
+    for (int k = c->top * 256; k < top * 256; k++) c->b[k] = S_AIR;
+    atomic_init(&c->refs, 1);
+    c->top = top;
+    c->b[(y - MINY) << 8 | i] = st;
+    int h = MAX(c->height[i], y - MINY);
+    while (h >= 0 && c->b[h << 8 | i] == S_AIR) h--;
+    c->height[i] = h;
+    chunk_drop(s->c);
+    s->c = c, s->edited = true;
+    for (int k = 0; k < 9; k++) {
+        Slot *n = slot((x >> 4) + k % 3 - 1, (z >> 4) + k / 3 - 1);
+        if (n->live) n->ver++;
+    }
+}
+
+static int ring_cmp(const void *a, const void *b) {
+    const int *p = a, *q = b, d = p[0] * p[0] + p[1] * p[1] - q[0] * q[0] - q[1] * q[1];
+    return d ? d : p[0] != q[0] ? p[0] - q[0] : p[1] - q[1];
+}
+
+static void world_distance(int rd) {
+    world.rd = CLAMP(rd, 2, RD_MAX), world.nring = 0;
+    for (int z = -world.rd - 1; z <= world.rd + 1; z++)
+        for (int x = -world.rd - 1; x <= world.rd + 1; x++) world.ring[world.nring][0] = x, world.ring[world.nring++][1] = z;
+    qsort(world.ring, world.nring, sizeof *world.ring, ring_cmp);
+}
+
+static void world_close(void) {
+    while (atomic_load(&world.flying)) world_drain(), usleep(500);
+    for (int i = 0; i < GRID * GRID; i++) slot_free(world.s + i);
+    world.seen = world.nup;
+    world_uploaded();
+    world.open = false;
+}
+
+static void world_open(i64 seed) {
+    if (world.open) world_close();
+    world_init(seed);
+    tints_init();
+    snprintf(world.dir, sizeof world.dir, "%s/saves/%lld", home, (long long)seed);
+    char *p = fmt("%s/x", world.dir);
+    mkdirs(p);
+    free(p);
+    world.open = true;
+}
+
+static void world_remesh(void) {
+    memset(heap, 0, sizeof heap);
+    world.seen = world.nup;
+    world_uploaded();
+    for (int i = 0; i < GRID * GRID; i++) world.s[i].nsolid = world.s[i].ntrans = 0, world.s[i].ver++;
+}
+
+static struct {
+    double pos[3], old[3], vel[3];
+    float yaw, pitch, fov, eye;
+    bool ground, fly, sprint, sneak, wall, wet;
+    int sel, hot[9];
+    i64 time;
+} me;
+
+typedef struct { double a[3], b[3]; } Box;
+
+static Box body_box(void) {
+    double h = me.sneak && !me.fly ? 1.5 : 1.8;
+    return (Box){{me.pos[0] - .3, me.pos[1], me.pos[2] - .3}, {me.pos[0] + .3, me.pos[1] + h, me.pos[2] + .3}};
+}
+
+static double sweep(const Box *b, int ax, double d) {
+    int lo[3], hi[3], u = (ax + 1) % 3, w = (ax + 2) % 3;
+    for (int i = 0; i < 3; i++) lo[i] = floor(b->a[i] - (i == ax && d < 0 ? -d : 0)) - (i == 1), hi[i] = floor(b->b[i] + (i == ax && d > 0 ? d : 0));
+    for (int x = lo[0]; x <= hi[0]; x++)
+        for (int y = lo[1]; y <= hi[1]; y++)
+            for (int z = lo[2]; z <= hi[2]; z++) {
+                int s = get_block(x, y, z), o[3] = {x, y, z};
+                static const float cube[1][6] = {{0, 0, 0, 1, 1, 1}};
+                if (s >= 0 && blk[state_blk[s]].flags & (F_AIR | F_NOCOL | F_WATER | F_LAVA)) continue;
+                const State *m = s < 0 ? nullptr : state_get(s);
+                const float(*q)[6] = m ? m->box : cube;
+                for (int i = 0; i < (m ? m->nbox : 1); i++) {
+                    if (b->b[u] <= o[u] + q[i][u] + 1e-7 || b->a[u] >= o[u] + q[i][u + 3] - 1e-7 || b->b[w] <= o[w] + q[i][w] + 1e-7 || b->a[w] >= o[w] + q[i][w + 3] - 1e-7) continue;
+                    double f = o[ax] + q[i][ax] - b->b[ax], n = o[ax] + q[i][ax + 3] - b->a[ax];
+                    if (d > 0 && f >= -1e-7) d = MIN(d, MAX(f, 0));
+                    if (d < 0 && n <= 1e-7) d = MAX(d, MIN(n, 0));
+                }
+            }
+    return fabs(d) < 1e-7 ? 0 : d;
+}
+
+static void shift(Box *b, int ax, double d) { b->a[ax] += d, b->b[ax] += d; }
+
+static void slide(Box *b, double d[3]) {
+    int order[3] = {1, fabs(d[0]) < fabs(d[2]) ? 2 : 0, fabs(d[0]) < fabs(d[2]) ? 0 : 2};
+    for (int i = 0; i < 3; i++) shift(b, order[i], d[order[i]] = sweep(b, order[i], d[order[i]]));
+}
+
+static void move(void) {
+    double d[3] = {me.vel[0], me.vel[1], me.vel[2]}, want[3];
+    Box b = body_box(), at = b;
+    if (me.sneak && me.ground && !me.fly)
+        for (int ax = 0; ax < 3; ax += 2)
+            while (d[ax]) {
+                Box q = b;
+                shift(&q, ax, d[ax]);
+                if (ax == 2) shift(&q, 0, d[0]);
+                if (sweep(&q, 1, -.6) != -.6) break;
+                d[ax] = fabs(d[ax]) < .05 ? 0 : d[ax] - copysign(.05, d[ax]);
+            }
+    memcpy(want, d, sizeof d);
+    slide(&b, d);
+    bool hit = d[0] != want[0] || d[2] != want[2], land = d[1] != want[1] && want[1] < 0;
+    if (hit && (me.ground || land)) {
+        double e[3] = {want[0], .6, want[2]};
+        Box q = at;
+        slide(&q, e);
+        double down = sweep(&q, 1, -e[1]);
+        shift(&q, 1, down), e[1] += down;
+        if (e[0] * e[0] + e[2] * e[2] > d[0] * d[0] + d[2] * d[2]) memcpy(d, e, sizeof d);
+    }
+    for (int i = 0; i < 3; i++) {
+        me.pos[i] += d[i];
+        if (d[i] != want[i] && (i != 1 || d[1] < .5)) me.vel[i] = 0;
+    }
+    me.ground = land, me.wall = hit;
+}
+
+typedef struct { float x, z; bool jump, sneak, sprint; } Input;
+
+static void player_tick(Input in) {
+    memcpy(me.old, me.pos, sizeof me.pos);
+    me.time++;
+    if (!chunk_at((int)floor(me.pos[0]) >> 4, (int)floor(me.pos[2]) >> 4)) return;
+    for (int i = 0; i < 3; i++)
+        if (fabs(me.vel[i]) < .003) me.vel[i] = 0;
+    int feet = get_block(floor(me.pos[0]), floor(me.pos[1] + .1), floor(me.pos[2])), below = get_block(floor(me.pos[0]), floor(me.pos[1] - .500001), floor(me.pos[2]));
+    if (feet >= 0) state_get(feet);
+    bool wet = feet >= 0 && model.fluid[feet] && !me.fly;
+    me.wet = wet, me.sneak = in.sneak && !me.fly;
+    me.sprint = (in.sprint || me.sprint) && in.z > 0 && !me.sneak && !(me.wall && !me.fly);
+    float x = in.x * .98f, z = in.z * .98f, slip = .6f;
+    if (below >= 0 && strstr(blk[state_blk[below]].name, "ice")) slip = strstr(blk[state_blk[below]].name, "blue") ? .989f : .98f;
+    if (me.sneak) x *= .3f, z *= .3f;
+    float walk = me.sprint ? .13f : .1f, f = me.ground ? slip : 1, speed = wet ? .02f : me.fly ? me.sprint ? .1f : .05f : me.ground ? walk * (.216f / (slip * slip * slip)) : me.sprint ? .025999999f : .02f;
+    float s = sinf(me.yaw * (float)M_PI / 180), c = cosf(me.yaw * (float)M_PI / 180), len = x * x + z * z;
+    if (me.fly) me.vel[1] += (in.jump - in.sneak) * .15;
+    else if (wet) me.vel[1] += (in.jump - in.sneak) * .04;
+    else if (in.jump && me.ground) {
+        me.vel[1] = MAX((double).42f, me.vel[1]);
+        if (me.sprint) me.vel[0] -= s * .2, me.vel[2] += c * .2;
+    }
+    if (len > 1) x /= sqrtf(len), z /= sqrtf(len);
+    me.vel[0] += (x * c - z * s) * speed, me.vel[2] += (z * c + x * s) * speed;
+    double y0 = me.pos[1];
+    move();
+    if (me.fly) {
+        for (int i = 0; i < 3; i++) me.vel[i] *= i == 1 ? .6 : .91f * f;
+        if (me.ground) me.fly = false;
+    } else if (wet) {
+        float drag = me.sprint ? .9f : .8f;
+        me.vel[0] *= drag, me.vel[2] *= drag, me.vel[1] = me.vel[1] * .8f - (me.sprint ? 0 : .005);
+        Box b = body_box();
+        shift(&b, 1, .6 - me.pos[1] + y0);
+        if (me.wall && sweep(&b, 0, copysign(.01, me.vel[0])) && sweep(&b, 2, copysign(.01, me.vel[2]))) me.vel[1] = .3f;
+    } else me.vel[0] *= .91f * f, me.vel[2] *= .91f * f, me.vel[1] = (me.vel[1] - .08) * .98f;
+}
+
+typedef struct { int p[3], dir, st; double t; } Hit;
+
+static bool ray_block(const double *o, const double *d, int x, int y, int z, int st, Hit *h) {
+    static const float cube[1][6] = {{0, 0, 0, 1, 1, 1}};
+    const State *m = state_get(st);
+    const float(*q)[6] = m->nbox ? m->box : cube;
+    int p[3] = {x, y, z};
+    bool any = false;
+    for (int i = 0; i < MAX(m->nbox, 1); i++) {
+        double lo = -INFINITY, hi = INFINITY;
+        int face = 0;
+        for (int k = 0; k < 3; k++) {
+            double a = (p[k] + q[i][k] - o[k]) / d[k], b = (p[k] + MIN(q[i][k + 3], 1) - o[k]) / d[k];
+            if (MIN(a, b) > lo) lo = MIN(a, b), face = (k == 0 ? WEST : k == 1 ? DOWN : NORTH) + (d[k] < 0);
+            hi = MIN(hi, MAX(a, b));
+        }
+        if (lo > hi || lo < 0 || lo >= h->t) continue;
+        *h = (Hit){{x, y, z}, face, st, lo};
+        any = true;
+    }
+    return any;
+}
+
+static bool raycast(const double *o, const double *d, double reach, Hit *h) {
+    int p[3], st[3];
+    double t[3], dt[3];
+    for (int i = 0; i < 3; i++) p[i] = floor(o[i]), st[i] = d[i] < 0 ? -1 : 1, dt[i] = fabs(1 / d[i]), t[i] = d[i] ? ((d[i] < 0 ? o[i] - p[i] : p[i] + 1 - o[i]) * dt[i]) : INFINITY;
+    h->t = reach;
+    for (double at = 0; at <= reach;) {
+        int s = get_block(p[0], p[1], p[2]);
+        if (s >= 0 && !(blk[state_blk[s]].flags & (F_AIR | F_WATER | F_LAVA)) && ray_block(o, d, p[0], p[1], p[2], s, h)) return true;
+        int k = t[0] < t[1] ? t[0] < t[2] ? 0 : 2 : t[1] < t[2] ? 1 : 2;
+        at = t[k], t[k] += dt[k], p[k] += st[k];
+    }
+    return false;
+}
+
+static int with_prop(int st, const char *k, const char *v) {
+    const Blk *b = blk + state_blk[st];
+    int p = prop_index(b, k, strlen(k)), i = p < 0 ? -1 : val_index(b, p, v, strlen(v)), m = 1;
+    if (i < 0) return st;
+    for (int q = b->nprop - 1; q > p; q--) m *= b->nval[q];
+    return st + (i - state_val(b, st, p)) * m;
+}
+
+static int place_state(int id, const Hit *h, double hy) {
+    static const char *dir[] = {"south", "west", "north", "east"}, *face[] = {"down", "up", "north", "south", "west", "east"}, *axis[] = {"y", "y", "z", "z", "x", "x"};
+    const Blk *b = blk + id;
+    int look = (int)floorf(me.yaw / 90 + .5f) & 3, st = b->first + b->def;
+    bool stairs = strstr(b->name, "stairs"), top = h->dir == DOWN || (h->dir != UP && hy > .5);
+    st = with_prop(st, "axis", axis[h->dir]);
+    st = with_prop(st, "facing", dir[stairs ? look : look ^ 2]);
+    if (!strcmp(b->name, "wall_torch") || strstr(b->name, "ladder")) st = with_prop(st, "facing", face[h->dir]);
+    if (stairs || strstr(b->name, "trapdoor")) st = with_prop(st, "half", top ? "top" : "bottom");
+    return with_prop(st, "type", top ? "top" : "bottom");
+}
+
+static u32 opt[] = {0, 12, 70, 1, 0, 100, 50};
+enum { O_API, O_RD, O_FOV, O_VSYNC, O_SCALE, O_SENS, O_GAMMA };
+static const struct { const char *key; u32 lo, hi; } OPT[] = {{"preferredGraphicsBackend", 0, 2}, {"renderDistance", 2, RD_MAX}, {"fov", 30, 110}, {"enableVsync", 0, 1}, {"guiScale", 0, 6}, {"mouseSensitivity", 0, 200}, {"gamma", 0, 100}};
+static const char *const API[] = {"default", "opengl", "vulkan"};
+
+static void options_load(void) {
+    char *p = fmt("%s/options.txt", home), *s = slurp(p, nullptr);
+    for (char *l = s; l && *l; l += strcspn(l, "\n"), l += *l == '\n')
+        for (int i = 0; i < LEN(OPT); i++) {
+            size_t n = strlen(OPT[i].key);
+            if (strncmp(l, OPT[i].key, n) || l[n] != ':') continue;
+            if (i) opt[i] = CLAMP((u32)strtoul(l + n + 1, nullptr, 10), OPT[i].lo, OPT[i].hi);
+            else for (int k = 0; k < 3; k++) if (!strncmp(l + n + 2, API[k], strlen(API[k]))) opt[0] = k;
+        }
+    free(s), free(p);
+}
+
+static void options_save(void) {
+    char b[512], *p = fmt("%s/options.txt", home);
+    int n = snprintf(b, sizeof b, "%s:\"%s\"\n", OPT[0].key, API[opt[0]]);
+    for (int i = 1; i < LEN(OPT); i++) n += snprintf(b + n, sizeof b - n, "%s:%u\n", OPT[i].key, opt[i]);
+    mkdirs(p);
+    write_file(p, b, n);
+    free(p);
+}
+
+static GLFWwindow *win;
+static const Gpu *gpu;
+static bool down[GLFW_KEY_LAST + 1], hit[GLFW_KEY_LAST + 1], mdown[8], mhit[8];
+static double mx, my, look_x, look_y, wheel;
+static char typed[32];
+static bool grabbed;
+
+static void on_key(GLFWwindow *w, int k, int sc, int a, int m) {
+    (void)w, (void)sc, (void)m;
+    if (k < 0) return;
+    if (a == GLFW_PRESS || k == GLFW_KEY_BACKSPACE) hit[k] |= a != GLFW_RELEASE;
+    down[k] = a != GLFW_RELEASE;
+}
+
+static void on_char(GLFWwindow *w, unsigned c) {
+    (void)w;
+    size_t n = strlen(typed);
+    if (c < 127 && n + 1 < sizeof typed) typed[n] = c, typed[n + 1] = 0;
+}
+
+static void on_button(GLFWwindow *w, int b, int a, int m) {
+    (void)w, (void)m;
+    if (b > 7) return;
+    if (a == GLFW_PRESS) mhit[b] = true;
+    mdown[b] = a == GLFW_PRESS;
+}
+
+static void on_move(GLFWwindow *w, double x, double y) {
+    int ww, wh, fw, fh;
+    glfwGetWindowSize(w, &ww, &wh), glfwGetFramebufferSize(w, &fw, &fh);
+    if (grabbed) look_x += x - mx, look_y += y - my, mx = x, my = y;
+    else mx = x * fw / MAX(ww, 1), my = y * fh / MAX(wh, 1);
+}
+
+static void on_wheel(GLFWwindow *w, double x, double y) {
+    (void)w, (void)x;
+    wheel += y;
+}
+
+static void on_focus(GLFWwindow *w, int f) {
+    (void)w;
+    if (!f) memset(down, 0, sizeof down), memset(mdown, 0, sizeof mdown);
+}
+
+static void grab(bool on) {
+    if (on == grabbed) return;
+    grabbed = on;
+    glfwSetInputMode(win, GLFW_CURSOR, on ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    if (glfwRawMouseMotionSupported()) glfwSetInputMode(win, GLFW_RAW_MOUSE_MOTION, on);
+    glfwGetCursorPos(win, &mx, &my);
+    look_x = look_y = 0;
+}
+
+static void gpu_stop(void) {
+    if (gpu) gpu->quit();
+    if (win) glfwDestroyWindow(win);
+    gpu = nullptr, win = nullptr, grabbed = false;
+}
+
+static bool gpu_start(int pref, bool show, bool strict) {
+    int w = 1280, h = 720;
+    if (win) glfwGetWindowSize(win, &w, &h);
+    gpu_stop();
+#ifdef WHISKER_VULKAN
+    const Gpu *try[2] = {&VULKAN, &GL};
+    if (pref == 1) try[0] = &GL, try[1] = &VULKAN;
+#else
+    const Gpu *try[] = {&GL};
+    if (strict && pref == 2) return false;
+#endif
+    for (int i = 0; i < (strict ? 1 : LEN(try)); i++) {
+        bool api = try[i] == &GL;
+        glfwDefaultWindowHints();
+        glfwWindowHint(GLFW_VISIBLE, show);
+        glfwWindowHint(GLFW_CLIENT_API, api ? GLFW_OPENGL_API : GLFW_NO_API);
+        if (api) glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4), glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6), glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHintString(GLFW_WAYLAND_APP_ID, "whisker"), glfwWindowHintString(GLFW_X11_CLASS_NAME, "whisker");
+        if (api || show) {
+            if (!api && !glfwVulkanSupported()) continue;
+            if (!(win = glfwCreateWindow(w, h, "Whisker " VERSION, nullptr, nullptr))) continue;
+        }
+        gpu = try[i];
+        if (gpu->init(win)) {
+            if (!win) return true;
+            glfwSetKeyCallback(win, on_key), glfwSetCharCallback(win, on_char), glfwSetMouseButtonCallback(win, on_button), glfwSetCursorPosCallback(win, on_move);
+            glfwSetScrollCallback(win, on_wheel), glfwSetWindowFocusCallback(win, on_focus);
+            return true;
+        }
+        fprintf(stderr, "whisker: %s is not available\n", gpu->name);
+        gpu_stop();
+    }
+    return false;
+}
+
+enum { CRUST = 0x11111b, MANTLE = 0x181825, BASE = 0x1e1e2e, SURF0 = 0x313244, SURF1 = 0x45475a, OVERLAY = 0x6c7086, SUBTEXT = 0xa6adc8, TEXT = 0xcdd6f4, MAUVE = 0xcba6f7, GREEN = 0xa6e3a1, RED = 0xf38ba8, BLUE = 0x89b4fa, YELLOW = 0xf9e2af };
+
+static struct {
+    Vtx v[UI_MAX];
+    int n, w, h, s;
+    u8 width[256];
+} ui;
+
+static void ui_quad(const float p[4][2], const float uv[4][2], int layer, u32 col, int alpha) {
+    if (ui.n + 4 > UI_MAX) return;
+    for (int i = 0; i < 4; i++)
+        ui.v[ui.n++] = (Vtx){CLAMP(p[i][0] * 4, 0, 65535), CLAMP(p[i][1] * 4, 0, 65535), 0, 0, (u32)(uv[i][0] * 32 + 256.5f) | (u32)(uv[i][1] * 32 + 256.5f) << 10 | (u32)layer << 20,
+                             (col >> 16 & 255) | (col & 0xff00) | (col & 255) << 16 | (u32)alpha << 24};
+}
+
+static void image(float x, float y, float w, float h, int layer, u32 col, int alpha) {
+    ui_quad((float[4][2]){{x, y}, {x, y + h}, {x + w, y + h}, {x + w, y}}, (float[4][2]){{0, 0}, {0, 16}, {16, 16}, {16, 0}}, layer, col, alpha);
+}
+
+static void rect(float x, float y, float w, float h, u32 col, int alpha) { image(x, y, w, h, 1, col, alpha); }
+
+static void font_init(void) {
+    for (int c = 0; c < 256; c++)
+        for (int i = 0; i < TEX * TEX; i++)
+            if (texels[GLYPH + c][i * 4 + 3]) ui.width[c] = MAX(ui.width[c], i % TEX / 4 + 2);
+    ui.width[' '] = 4;
+}
+
+static int text_width(const char *s) {
+    int w = 0;
+    while (*s) w += ui.width[(u8)*s++];
+    return w;
+}
+
+static void text(float x, float y, float k, u32 col, const char *s) {
+    for (; *s; x += ui.width[(u8)*s++] * k) image(x, y, 8 * k, 8 * k, GLYPH + (u8)*s, col, 255);
+}
+
+static void center(float y, float k, u32 col, const char *s) { text(roundf((ui.w - text_width(s) * k) / 2), y, k, col, s); }
+
+static bool button(float x, float y, float w, float h, const char *label, bool on) {
+    bool over = !grabbed && on && mx >= x && my >= y && mx < x + w && my < y + h;
+    float b = ui.s;
+    rect(x, y, w, h, over ? MAUVE : SURF1, 255);
+    rect(x + b, y + b, w - 2 * b, h - 2 * b, over ? SURF1 : on ? SURF0 : MANTLE, 255);
+    text(roundf(x + (w - text_width(label) * ui.s) / 2), roundf(y + (h - 7 * ui.s) / 2), ui.s, on ? TEXT : OVERLAY, label);
+    if (over && mhit[0]) return mhit[0] = false, true;
+    return false;
+}
+
+static bool slider(float x, float y, float w, float h, const char *label, int o) {
+    const u32 lo = OPT[o].lo, hi = OPT[o].hi, was = opt[o];
+    bool over = mx >= x && my >= y && mx < x + w && my < y + h;
+    if (over && mdown[0]) opt[o] = lo + (u32)(CLAMP((mx - x) / w, 0., 1.) * (hi - lo) + .5);
+    rect(x, y, w, h, over ? MAUVE : SURF1, 255);
+    rect(x + ui.s, y + ui.s, w - 2 * ui.s, h - 2 * ui.s, MANTLE, 255);
+    rect(x + ui.s, y + ui.s, (w - 2 * ui.s) * (opt[o] - lo) / (hi - lo), h - 2 * ui.s, SURF1, 255);
+    text(roundf(x + (w - text_width(label) * ui.s) / 2), roundf(y + (h - 7 * ui.s) / 2), ui.s, TEXT, label);
+    return opt[o] != was;
+}
+
+static void icon(int id, float x, float y, float s) {
+    const Blk *b = blk + id;
+    const State *m = state_get(b->first + b->def);
+    static const signed char want[3] = {UP, SOUTH, EAST};
+    u32 col = b->tint == T_CONST ? b->color : b->tint == T_WATER ? 0x3f76e4 : b->tint == T_NONE ? 0xffffff : b->tint == T_DRY ? 0xa17448 : 0x79c05a;
+    for (int f = 0; f < 3; f++)
+        for (int p = 0; p < m->n; p++)
+            for (int k = 0; k < m->part[p].v->n; k++) {
+                const Quad *q = m->part[p].v->q + k;
+                if (q->dir != want[f]) continue;
+                float o[4][2];
+                for (int i = 0; i < 4; i++) {
+                    const float *v = q->p[i];
+                    o[i][0] = x + s * (.5f + (v[0] - v[2]) * .45f), o[i][1] = y + s * (.5f + (v[0] + v[2] - 1) * .225f - (v[1] - .5f) * .53f);
+                }
+                u32 c = q->tint ? col : 0xffffff;
+                float sh = f == 0 ? 1 : f == 1 ? .8f : .6f;
+                ui_quad(o, q->uv, q->layer, (u32)((c >> 16) * sh) << 16 | (u32)((c >> 8 & 255) * sh) << 8 | (u32)((c & 255) * sh), 255);
+            }
+    if (b->flags & (F_WATER | F_LAVA)) image(x + s * .1f, y + s * .1f, s * .8f, s * .8f, fluid_tex[model.fluid[b->first + b->def] - 1][0], col, 255);
+}
+
+static J *day;
+
+static void track(const char *name, double t, float o[4]) {
+    J *tr = jget(jget(day, "tracks"), name), *k = tr ? jget(tr, "keyframes") : nullptr, *a = nullptr, *b = nullptr, *first = k ? k->kid : nullptr, *last = nullptr;
+    if (!first) die("missing timeline %s", name);
+    for (k = first; k; last = k, k = k->next)
+        if (jnum(k, "ticks", 0) <= t) a = k, b = k->next;
+    double t0, t1;
+    if (!a) a = last, b = first, t0 = jnum(a, "ticks", 0) - 24000, t1 = jnum(b, "ticks", 0);
+    else t0 = jnum(a, "ticks", 0), t1 = b ? jnum(b, "ticks", 0) : jnum(b = first, "ticks", 0) + 24000;
+    float f = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
+    J *va = jget(a, "value"), *vb = jget(b, "value");
+    if (va->t == 'n') {
+        o[0] = va->n + (vb->n - va->n) * f;
+        return;
+    }
+    u32 ca = strtoul(va->s + 1, nullptr, 16), cb = strtoul(vb->s + 1, nullptr, 16);
+    for (int i = 0; i < 4; i++) {
+        int s = i == 3 ? 24 : 16 - 8 * i;
+        float p = (ca >> s & 255) / 255.f, q = (cb >> s & 255) / 255.f;
+        o[i] = p + (q - p) * f;
+    }
+}
+
+static double sun_angle(double t) {
+    double x = fmod(t + 18000, 24000) / 24000, lo = 0, hi = 1, s = .5;
+    for (int i = 0; i < 40; i++, s = (lo + hi) / 2) {
+        double v = 3 * s * (1 - s) * (1 - s) * .362 + 3 * s * s * (1 - s) * .638 + s * s * s;
+        if (v < x) lo = s;
+        else hi = s;
+    }
+    return 2 * M_PI * (3 * s * (1 - s) * (1 - s) * .241 + 3 * s * s * (1 - s) * .759 + s * s * s);
+}
+
+static struct {
+    Draw solid[GRID * GRID], trans[GRID * GRID];
+    Upload up[256];
+    Patch patch[LEN(anims)];
+    u8 px[LEN(anims)][TEX * TEX * 4];
+    float sky[3], fog[3];
+    bool warm;
+} view;
+
+static int near_first(const void *a, const void *b) {
+    const float *p = ((const Draw *)a)->off, *q = ((const Draw *)b)->off;
+    float d = (p[0] + 8) * (p[0] + 8) + (p[2] + 8) * (p[2] + 8) - (q[0] + 8) * (q[0] + 8) - (q[2] + 8) * (q[2] + 8);
+    return (d > 0) - (d < 0);
+}
+
+static int far_first(const void *a, const void *b) { return near_first(b, a); }
+
+static int animate(i64 tick) {
+    int n = 0;
+    for (int i = 0; i < nanim; i++) {
+        Anim *a = anims + i;
+        int t = tick % ((i64)a->n * a->time), k = t / a->time, f = t % a->time, key = a->lerp ? t : k;
+        if (key == a->last) continue;
+        a->last = key;
+        const u8 *p = a->px + a->seq[k] * TEX * TEX * 4ul, *q = a->px + a->seq[(k + 1) % a->n] * TEX * TEX * 4ul;
+        for (int j = 0; a->lerp && j < TEX * TEX * 4; j++) view.px[i][j] = (p[j] * (a->time - f) + q[j] * f) / a->time;
+        view.patch[n++] = (Patch){a->layer, a->lerp ? view.px[i] : p};
+    }
+    return n;
+}
+
+static void camera(Frame *f, const double *eye, float yaw, float pitch, float fov, double time) {
+    float y = yaw * (float)M_PI / 180, p = pitch * (float)M_PI / 180, t = tanf(fov * (float)M_PI / 360), as = (float)f->w / f->h;
+    float fw[3] = {-sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p)}, r[3] = {-cosf(y), 0, -sinf(y)};
+    float u[3] = {r[1] * fw[2] - r[2] * fw[1], r[2] * fw[0] - r[0] * fw[2], r[0] * fw[1] - r[1] * fw[0]};
+    Uni *q = &f->u;
+    memset(q->vp, 0, sizeof q->vp);
+    for (int i = 0; i < 3; i++) {
+        q->vp[i * 4] = r[i] / t / as, q->vp[i * 4 + 1] = u[i] / t, q->vp[i * 4 + 3] = fw[i];
+        q->right[i] = r[i] * t * as, q->up[i] = u[i] * t, q->fwd[i] = fw[i];
+    }
+    q->vp[14] = .05f;
+    double tod = fmod(time, 24000), sun = sun_angle(tod);
+    float sky[4], fog[4], lc[4], lf[4], dawn[4], cl[4], rd = world.rd * 16;
+    track("minecraft:visual/sky_color", tod, sky), track("minecraft:visual/fog_color", tod, fog), track("minecraft:visual/sky_light_color", tod, lc);
+    track("minecraft:visual/sky_light_factor", tod, lf), track("minecraft:visual/sunrise_sunset_color", tod, dawn), track("minecraft:visual/cloud_color", tod, cl);
+    int bx = floor(eye[0]), bz = floor(eye[2]), in = get_block(bx, floor(eye[1]), bz);
+    const Chunk *c = chunk_at(bx >> 4, bz >> 4);
+    const Biome *b = W.biome + (c ? c->biome[(bz & 15) << 4 | (bx & 15)] : 0);
+    float mixf = 1 - powf(MIN(world.rd, 32) / 32.f * .75f + .25f, .25f);
+    for (int i = 0; i < 3; i++) {
+        float s = b->name[0] ? (b->sky >> (16 - 8 * i) & 255) / 255.f : .5f, g = b->name[0] ? (b->fog >> (16 - 8 * i) & 255) / 255.f : .5f, k = view.warm ? .02f : 1;
+        view.sky[i] += (s - view.sky[i]) * k, view.fog[i] += (g - view.fog[i]) * k;
+        q->sky[i] = view.sky[i] * sky[i], q->fog[i] = view.fog[i] * fog[i];
+        float side = MAX(fw[0] * (sin(sun) > 0 ? -1 : 1), 0) * dawn[3];
+        if (world.rd >= 4) q->fog[i] += (dawn[i] - q->fog[i]) * side;
+        q->fog[i] += (q->sky[i] - q->fog[i]) * mixf;
+        q->light[i] = lc[i], q->dawn[i] = dawn[i], q->tint[i] = (0xffd88c >> (16 - 8 * i) & 255) / 255.f;
+    }
+    view.warm = c != nullptr;
+    q->sky[3] = MIN(rd, 512), q->fog[3] = rd, q->range[0] = 0, q->range[1] = 1024, q->range[3] = dawn[3];
+    q->light[3] = lf[0], q->tint[3] = 1.4f, q->dawn[3] = sin(sun) > 0 ? -1 : 1;
+    if (in >= 0 && (state_get(in), model.fluid[in])) {
+        bool lava = model.fluid[in] == 2;
+        for (int i = 0; i < 3; i++) q->sky[i] = q->fog[i] = lava ? (float[]){.6f, .1f, 0}[i] : (float[]){5 / 255.f, 5 / 255.f, 51 / 255.f}[i];
+        q->range[0] = lava ? .25f : -8, q->range[1] = lava ? 1 : 96, q->range[3] = 0;
+    }
+    q->sun[0] = sin(sun), q->sun[1] = cos(sun), q->sun[2] = SUN, q->sun[3] = SUN + 1 + (int)(time / 24000) % 8;
+    q->cloud[0] = CLOUD, q->cloud[1] = 192.33 - eye[1], q->cloud[2] = fmod(fmod(eye[0] + time * .03, 3072) + 3072, 3072), q->cloud[3] = fmod(fmod(eye[2] + 3.96, 3072) + 3072, 3072);
+    q->scr[2] = opt[O_GAMMA] / 100.f, q->scr[3] = cl[0];
+    for (int i = 0; i < GRID * GRID; i++) {
+        const Slot *s = world.s + i;
+        if (!s->live || !(s->nsolid + s->ntrans)) continue;
+        Draw d = {s->block, s->first, s->nsolid, {s->cx * 16. - eye[0], MINY - eye[1], s->cz * 16. - eye[2]}};
+        int out[5] = {};
+        for (int k = 0; k < 8; k++) {
+            float v[3] = {d.off[0] + (k & 1) * 16, d.off[1] + (k >> 1 & 1) * s->top, d.off[2] + (k >> 2) * 16}, cp[4] = {};
+            for (int m = 0; m < 3; m++) cp[0] += q->vp[m * 4] * v[m], cp[1] += q->vp[m * 4 + 1] * v[m], cp[3] += q->vp[m * 4 + 3] * v[m];
+            out[0] += cp[0] > cp[3], out[1] += cp[0] < -cp[3], out[2] += cp[1] > cp[3], out[3] += cp[1] < -cp[3], out[4] += cp[3] <= 0;
+        }
+        if (out[0] == 8 || out[1] == 8 || out[2] == 8 || out[3] == 8 || out[4] == 8) continue;
+        if (d.n) view.solid[f->nsolid++] = d;
+        d.first += d.n, d.n = s->ntrans;
+        if (d.n) view.trans[f->ntrans++] = d;
+    }
+    qsort(view.solid, f->nsolid, sizeof(Draw), near_first), qsort(view.trans, f->ntrans, sizeof(Draw), far_first);
+    f->solid = view.solid, f->trans = view.trans, f->world = true;
+}
+
+static void present(Frame *f, i64 tick) {
+    f->npatch = animate(tick), f->patch = view.patch;
+    f->nup = world_uploads(view.up), f->up = view.up;
+    f->ui = ui.v, f->nui = ui.n;
+    f->u.scr[0] = f->w, f->u.scr[1] = f->h;
+    f->vsync = opt[O_VSYNC];
+    gpu->draw(f);
+    world_uploaded();
+    ui.n = 0;
+}
+
+enum { TITLE, GAME, PAUSE, OPTIONS, BLOCKS_SCREEN };
+
+static void player_file(bool save) {
+    char *p = fmt("%s/player", world.dir), *s;
+    if (save) {
+        int n = asprintf(&s, "%.17g %.17g %.17g %.9g %.9g %d %lld %d %d %d %d %d %d %d %d %d %d", me.pos[0], me.pos[1], me.pos[2], me.yaw, me.pitch, me.fly, (long long)me.time, me.sel, me.hot[0], me.hot[1], me.hot[2], me.hot[3], me.hot[4], me.hot[5], me.hot[6], me.hot[7], me.hot[8]);
+        if (n > 0) write_file(p, s, n), free(s);
+    } else {
+        static const char *def[] = {"grass_block", "stone", "oak_planks", "glass", "torch", "oak_stairs", "stone_brick_slab", "oak_log", "glowstone"};
+        int fly = 0;
+        long long t = 1000;
+        memset(&me, 0, sizeof me);
+        me.pos[0] = me.pos[2] = 8.5, me.pos[1] = NAN;
+        for (int i = 0; i < 9; i++) me.hot[i] = block(def[i]) - blk;
+        s = slurp(p, nullptr);
+        if (s) sscanf(s, "%lf %lf %lf %f %f %d %lld %d %d %d %d %d %d %d %d %d %d", me.pos, me.pos + 1, me.pos + 2, &me.yaw, &me.pitch, &fly, &t, &me.sel, me.hot, me.hot + 1, me.hot + 2, me.hot + 3, me.hot + 4, me.hot + 5, me.hot + 6, me.hot + 7, me.hot + 8);
+        for (int i = 0; i < 9; i++) me.hot[i] = CLAMP(me.hot[i], 0, nblk - 1);
+        me.sel = CLAMP(me.sel, 0, 8), me.fly = fly, me.time = MAX(t, 0), me.fov = 1, me.eye = 1.62f;
+        memcpy(me.old, me.pos, sizeof me.pos);
+        free(s);
+    }
+    free(p);
+}
+
+static void spawn(void) {
+    if (!isnan(me.pos[1])) return;
+    const Chunk *c = chunk_at((int)floor(me.pos[0]) >> 4, (int)floor(me.pos[2]) >> 4);
+    if (c) me.pos[1] = me.old[1] = c->height[((int)me.pos[2] & 15) << 4 | ((int)me.pos[0] & 15)] + MINY + 1;
+}
+
+static void eye_at(double part, double *o) {
+    for (int i = 0; i < 3; i++) o[i] = me.old[i] + (me.pos[i] - me.old[i]) * part + (i == 1 ? me.eye : 0);
+}
+
+static void look_dir(double *d) {
+    double y = me.yaw * M_PI / 180, p = me.pitch * M_PI / 180;
+    d[0] = -sin(y) * cos(p) + 1e-9, d[1] = -sin(p) + 1e-9, d[2] = cos(y) * cos(p) + 1e-9;
+}
+
+static void outline(const Frame *f, const Hit *h, const double *eye) {
+    const State *m = state_get(h->st);
+    static const float cube[1][6] = {{0, 0, 0, 1, 1, 1}};
+    const float(*q)[6] = m->nbox ? m->box : cube;
+    for (int b = 0; b < MAX(m->nbox, 1); b++)
+        for (int e = 0; e < 12; e++) {
+            int ax = e >> 2, u = (ax + 1) % 3, w = (ax + 2) % 3;
+            float s[2][2];
+            double on[2] = {h->p[u] + q[b][u + (e & 1) * 3] - eye[u], h->p[w] + q[b][w + (e >> 1 & 1) * 3] - eye[w]};
+            if ((e & 1 ? on[0] > 0 : on[0] < 0) && (e >> 1 & 1 ? on[1] > 0 : on[1] < 0)) continue;
+            bool ok = true;
+            for (int k = 0; k < 2; k++) {
+                float p[3], c[4] = {};
+                p[ax] = h->p[ax] + q[b][ax + k * 3] - eye[ax], p[u] = on[0], p[w] = on[1];
+                for (int r = 0; r < 4; r++) for (int i = 0; i < 3; i++) c[r] += f->u.vp[i * 4 + r] * p[i];
+                ok &= c[3] > .01f;
+                s[k][0] = (c[0] / c[3] * .5f + .5f) * f->w, s[k][1] = (.5f - c[1] / c[3] * .5f) * f->h;
+            }
+            float dx = s[1][0] - s[0][0], dy = s[1][1] - s[0][1], l = hypotf(dx, dy), t = MAX(f->h / 1080.f * 1.25f, 1);
+            if (!ok || l < .5f) continue;
+            dx *= t / l, dy *= t / l;
+            ui_quad((float[4][2]){{s[0][0] - dy, s[0][1] + dx}, {s[1][0] - dy, s[1][1] + dx}, {s[1][0] + dy, s[1][1] - dx}, {s[0][0] + dy, s[0][1] - dx}}, (float[4][2]){}, 1, 0, 102);
+        }
+}
+
+static void hud(double fps, bool debug) {
+    int s = ui.s, w = 22 * s, x = (ui.w - 9 * w) / 2, y = ui.h - w - 2 * s;
+    rect(x - 2 * s, y - 2 * s, 9 * w + 4 * s, w + 4 * s, CRUST, 200);
+    for (int i = 0; i < 9; i++) {
+        rect(x + i * w, y, w, w, i == me.sel ? MAUVE : SURF1, 255);
+        rect(x + i * w + s, y + s, w - 2 * s, w - 2 * s, i == me.sel ? SURF1 : BASE, 255);
+        icon(me.hot[i], x + i * w + 3 * s, y + 3 * s, w - 6 * s);
+    }
+    center(y - 12 * s, s, TEXT, blk[me.hot[me.sel]].name);
+    rect(ui.w / 2 - 4 * s - s / 2, ui.h / 2 - s / 2, 9 * s, s, TEXT, 220), rect(ui.w / 2 - s / 2, ui.h / 2 - 4 * s - s / 2, s, 9 * s, TEXT, 220);
+    if (!debug) return;
+    int ready = 0;
+    size_t quads = 0;
+    for (int i = 0; i < GRID * GRID; i++) ready += world.s[i].c != nullptr, quads += world.s[i].nsolid + world.s[i].ntrans;
+    const Chunk *c = chunk_at((int)floor(me.pos[0]) >> 4, (int)floor(me.pos[2]) >> 4);
+    char *l[] = {fmt("Whisker " VERSION "  %.0f fps  %s", fps, gpu->name), fmt("XYZ %.3f / %.3f / %.3f", me.pos[0], me.pos[1], me.pos[2]), fmt("Facing %.1f / %.1f", remainderf(me.yaw, 360), me.pitch),
+                 fmt("Biome %s", c ? W.biome[c->biome[((int)floor(me.pos[2]) & 15) << 4 | ((int)floor(me.pos[0]) & 15)]].name : "-"), fmt("Chunks %d  quads %zu  jobs %d", ready, quads, atomic_load(&world.flying)), fmt("Seed %lld  time %lld", (long long)W.seed, (long long)me.time)};
+    for (int i = 0; i < LEN(l); i++) {
+        rect(2 * s, (2 + i * 10) * s, (text_width(l[i]) + 3) * s, 10 * s, CRUST, 190);
+        text(4 * s, (3.5f + i * 10) * s, s, i ? TEXT : MAUVE, l[i]);
+        free(l[i]);
+    }
+}
+
+static int title_screen(char *seed) {
+    int s = ui.s, bw = 200 * s, bh = 20 * s, x = (ui.w - bw) / 2, y = ui.h / 4 + 34 * s, go = TITLE;
+    rect(0, 0, ui.w, ui.h, BASE, 255);
+    center(ui.h / 4 - 30 * s, s * 4, MAUVE, "Whisker");
+    center(ui.h / 4 + 6 * s, s, SUBTEXT, "Minecraft " VERSION ", native C");
+    size_t n = strlen(seed);
+    if (hit[GLFW_KEY_BACKSPACE] && n) seed[n - 1] = 0;
+    else if (n + strlen(typed) < 32) strcat(seed, typed);
+    rect(x, y, bw, bh, SURF1, 255), rect(x + s, y + s, bw - 2 * s, bh - 2 * s, CRUST, 255);
+    text(x + 6 * s, y + 6 * s, s, *seed ? TEXT : OVERLAY, *seed ? seed : "Seed (empty for random)");
+    if (*seed && fmod(now(), 1) < .5) rect(x + (6 + text_width(seed)) * s, y + 5 * s, s, 9 * s, MAUVE, 255);
+#ifdef WHISKER_DEV
+    bool may = true;
+#else
+    bool may = auth.state == AUTH_IN;
+#endif
+    if (button(x, y + 24 * s, bw, bh, "Singleplayer", may) || (may && hit[GLFW_KEY_ENTER])) go = GAME;
+    button(x, y + 48 * s, bw, bh, "Multiplayer (not built yet)", false);
+    int st = auth.state;
+    const char *l = st == AUTH_BUSY ? "Waiting for your browser, click to cancel" : st == AUTH_IN ? "Signed in" : "Sign in with Microsoft";
+    if (button(x, y + 72 * s, bw, bh, l, st != AUTH_IN)) {
+        if (st == AUTH_BUSY) auth.cancel = true;
+        else auth_start(true);
+    }
+    if (button(x, y + 96 * s, bw / 2 - 2 * s, bh, "Options", true)) go = OPTIONS;
+    if (button(x + bw / 2 + 2 * s, y + 96 * s, bw / 2 - 2 * s, bh, "Quit", true)) glfwSetWindowShouldClose(win, true);
+    if (st == AUTH_IN) center(y + 124 * s, s, GREEN, auth.name);
+    else if (st == AUTH_ERR) center(y + 124 * s, s, RED, auth.msg);
+    if (dl.err) text(4 * s, ui.h - 13 * s, s, RED, dl.err);
+    else if (dl.files) {
+        char *p = fmt("Downloading game files %d%%", (int)MIN(dl.done * 100 / MAX(dl.total, 1), 100));
+        rect(0, ui.h - 2 * s, ui.w * MIN((float)dl.done / MAX(dl.total, 1), 1), 2 * s, GREEN, 255);
+        text(4 * s, ui.h - 13 * s, s, SUBTEXT, p);
+        free(p);
+    }
+    return go;
+}
+
+static bool options_screen(bool in_game) {
+    static const char *name[] = {"Graphics API: Default", "Graphics API: Prefer OpenGL", "Graphics API: Prefer Vulkan"};
+    int s = ui.s, bw = 200 * s, bh = 20 * s, x = (ui.w - bw) / 2, y = MAX((ui.h - 158 * s) / 2, 30 * s);
+    rect(0, 0, ui.w, ui.h, BASE, in_game ? 200 : 255);
+    center(y - 24 * s, s * 2, MAUVE, "Options");
+    if (button(x, y, bw, bh, name[opt[O_API]], true)) opt[O_API] = (opt[O_API] + 1) % 3;
+#ifdef WHISKER_VULKAN
+    char *l = fmt("Running on %s", gpu->name);
+#else
+    char *l = fmt("Running on %s, built without Vulkan", gpu->name);
+#endif
+    center(y + 24 * s, s, SUBTEXT, l);
+    free(l);
+    static const struct { int o; const char *f; } row[] = {{O_RD, "Render distance: %u chunks"}, {O_FOV, "FOV: %u"}, {O_SENS, "Mouse sensitivity: %u%%"}, {O_GAMMA, "Brightness: %u%%"}};
+    for (int i = 0; i < LEN(row); i++) {
+        l = fmt(row[i].f, opt[row[i].o]);
+        slider(x, y + (38 + i * 24) * s, bw, bh, l, row[i].o);
+        free(l);
+    }
+    l = opt[O_SCALE] ? fmt("GUI scale: %u", opt[O_SCALE]) : fmt("GUI scale: Auto");
+    if (button(x, y + 134 * s, bw / 2 - 2 * s, bh, l, true)) opt[O_SCALE] = (opt[O_SCALE] + 1) % 7;
+    free(l);
+    if (button(x + bw / 2 + 2 * s, y + 134 * s, bw / 2 - 2 * s, bh, opt[O_VSYNC] ? "VSync: On" : "VSync: Off", true)) opt[O_VSYNC] ^= 1;
+    return button(x, y + 162 * s, bw, bh, "Done", true) || hit[GLFW_KEY_ESCAPE];
+}
+
+static bool blocks_screen(void) {
+    static int scroll;
+    static char find[32];
+    int s = ui.s, c = 20 * s, cols = 12, rows = 8, w = cols * c, x = (ui.w - w) / 2, y = (ui.h - rows * c) / 2, n = 0;
+    size_t l = strlen(find);
+    if (hit[GLFW_KEY_BACKSPACE] && l) find[l - 1] = 0;
+    else if (l + strlen(typed) < sizeof find) strcat(find, typed);
+    if (*typed) scroll = 0;
+    scroll = MAX(scroll - (int)wheel, 0);
+    rect(0, 0, ui.w, ui.h, CRUST, 140);
+    rect(x - 8 * s, y - 28 * s, w + 16 * s, rows * c + 36 * s, SURF1, 255), rect(x - 7 * s, y - 27 * s, w + 14 * s, rows * c + 34 * s, BASE, 255);
+    rect(x, y - 20 * s, w, 14 * s, CRUST, 255);
+    text(x + 4 * s, y - 17 * s, s, *find ? TEXT : OVERLAY, *find ? find : "Type to search blocks");
+    const char *tip = nullptr;
+    for (int i = 0; i < nblk; i++) {
+        if (blk[i].flags & F_AIR || !strstr(blk[i].name, find)) continue;
+        int k = n++ - scroll * cols, bx = x + k % cols * c, by = y + k / cols * c;
+        if (k < 0 || k >= rows * cols) continue;
+        bool over = mx >= bx && my >= by && mx < bx + c && my < by + c;
+        rect(bx + s / 2, by + s / 2, c - s, c - s, over ? MAUVE : SURF0, 255);
+        icon(i, bx + 3 * s, by + 3 * s, c - 6 * s);
+        if (!over) continue;
+        tip = blk[i].name;
+        if (mhit[0]) return me.hot[me.sel] = i, true;
+    }
+    scroll = MIN(scroll, MAX((n + cols - 1) / cols - rows, 0));
+    if (tip) {
+        rect(mx + 8 * s, my - 6 * s, (text_width(tip) + 6) * s, 13 * s, CRUST, 240);
+        text(mx + 11 * s, my - 3 * s, s, TEXT, tip);
+    }
+    return hit[GLFW_KEY_ESCAPE];
+}
+
+static i64 parse_seed(const char *s) {
+    i64 v;
+    char *e;
+    if (!*s) return RAND_bytes((u8 *)&v, 8) == 1 ? v : time(nullptr);
+    errno = 0, v = strtoll(s, &e, 10);
+    if (!*e && !errno) return v;
+    u32 h = 0;
+    while (*s) h = h * 31 + (u8)*s++;
+    return (int)h;
+}
+
+static void assets_load(void) {
+    if (!jar_open()) die("cannot read the client archive in %s", home);
+    blocks_init();
+    free(texels);
+    textures_init();
+    models_init();
+    font_init();
+    static Arena mem;
+    if (!(day = jar_json(&mem, "data/minecraft/timeline/%s.json", "day"))) die("missing day timeline");
+}
+
+static void ui_size(Frame *f) {
+    glfwGetFramebufferSize(win, &f->w, &f->h);
+    ui.w = f->w, ui.h = f->h;
+    ui.s = MAX(MIN(f->w / 320, f->h / 240), 1);
+    if (opt[O_SCALE]) ui.s = MIN((u32)ui.s, opt[O_SCALE]);
+}
+
+static bool loading(void) {
+    pthread_t th;
+    if (pthread_create(&th, nullptr, fetch_main, nullptr)) die("cannot start downloads");
+    pthread_detach(th);
+    double t0 = now();
+    while (dl.state == DL_CORE) {
+        if (!gpu && now() - t0 < .7) {
+            usleep(5000);
+            continue;
+        }
+        if (!gpu) {
+            ntex = 2, texels = xalloc(2 * sizeof *texels);
+            memset(texels[1], 255, sizeof *texels);
+            if (!gpu_start(opt[O_API], true, false)) die("neither Vulkan 1.3 nor OpenGL 4.6 is available");
+        }
+        Frame f = {};
+        glfwPollEvents();
+        if (glfwWindowShouldClose(win)) return false;
+        ui_size(&f);
+        if (!f.w || !f.h) continue;
+        float w = f.w * .5f, k = dl.total ? (float)dl.done / dl.total : 0;
+        rect(0, 0, f.w, f.h, BASE, 255), rect(f.w / 4.f, f.h / 2.f - 4, w, 8, SURF0, 255), rect(f.w / 4.f, f.h / 2.f - 4, w * k, 8, MAUVE, 255);
+        char *t = fmt("Whisker: downloading Minecraft " VERSION " (%d%%)", (int)(k * 100));
+        glfwSetWindowTitle(win, t);
+        free(t);
+        present(&f, 0);
+        if (!opt[O_VSYNC]) usleep(8000);
+    }
+    if (dl.state == DL_FAILED) die("%s", dl.err);
+    return true;
+}
+
+static void play(void) {
+    int screen = TITLE, back = TITLE;
+    u32 api = opt[O_API];
+    char seed[32] = "";
+    double last = now(), acc = 0, fps = 0, busy = 0, space = -1, save = last;
+    bool debug = false, hide = false;
+    while (!glfwWindowShouldClose(win)) {
+        memset(hit, 0, sizeof hit), memset(mhit, 0, sizeof mhit), *typed = 0, wheel = 0;
+        glfwPollEvents();
+        double t = now(), dt = MIN(t - last, .25);
+        last = t, fps += (1 / MAX(dt, 1e-5) - fps) * .05;
+        Frame f = {};
+        ui_size(&f);
+        if (!f.w || !f.h) {
+            usleep(20000);
+            continue;
+        }
+        if (screen == TITLE) {
+            screen = title_screen(seed);
+            if (screen == OPTIONS) back = TITLE;
+            if (screen == GAME) world_distance(opt[O_RD]), world_open(parse_seed(seed)), player_file(false), acc = 0, view.warm = false;
+        }
+        if (world.open) {
+            bool on = screen == GAME;
+            grab(on && glfwGetWindowAttrib(win, GLFW_FOCUSED));
+            if (on) {
+                double k = opt[O_SENS] / 200. * .6 + .2;
+                me.yaw += look_x * k * k * k * 8 * .15, me.pitch = CLAMP(me.pitch + look_y * k * k * k * 8 * .15, -90., 90.);
+                look_x = look_y = 0;
+                if (hit[GLFW_KEY_SPACE]) {
+                    if (t - space < .35) me.fly ^= true, space = -1;
+                    else space = t;
+                }
+                if (hit[GLFW_KEY_F3]) debug ^= true;
+                if (hit[GLFW_KEY_F1]) hide ^= true;
+                for (int i = 0; i < 9; i++) if (hit[GLFW_KEY_1 + i]) me.sel = i;
+                me.sel = ((me.sel - (int)wheel) % 9 + 9) % 9;
+            }
+            if (screen != PAUSE && !(screen == OPTIONS)) acc += dt * 20;
+            spawn();
+            for (; acc >= 1; acc--) player_tick(!on ? (Input){} : (Input){down[GLFW_KEY_A] - down[GLFW_KEY_D], down[GLFW_KEY_W] - down[GLFW_KEY_S], down[GLFW_KEY_SPACE], down[GLFW_KEY_LEFT_SHIFT], down[GLFW_KEY_LEFT_CONTROL]});
+            double eye[3], d[3];
+            Hit h;
+            me.eye += ((me.sneak ? 1.27f : 1.62f) - me.eye) * (1 - expf(-dt * 14));
+            me.fov += ((me.sprint ? 1.15f : 1) * (me.fly ? 1.1f : 1) - me.fov) * (1 - expf(-dt * 14));
+            eye_at(acc, eye), look_dir(d);
+            if (isnan(eye[1])) eye[1] = 100;
+            bool aim = raycast(eye, d, 5, &h);
+            if (on && aim) {
+                bool go = t - busy > .25;
+                if ((mhit[0] || (mdown[0] && go))) busy = t, set_block(h.p[0], h.p[1], h.p[2], S_AIR);
+                else if (mhit[1] || (mdown[1] && go)) {
+                    int p[3] = {h.p[0], h.p[1], h.p[2]}, at_ = get_block(p[0], p[1], p[2]);
+                    if (!(blk[state_blk[at_]].flags & F_REPL)) for (int i = 0; i < 3; i++) p[i] += FACING[h.dir][i];
+                    int now_ = get_block(p[0], p[1], p[2]), st = place_state(me.hot[me.sel], &h, eye[1] + d[1] * h.t - h.p[1]);
+                    Box b = body_box();
+                    bool in = p[0] < b.b[0] && p[0] + 1 > b.a[0] && p[1] < b.b[1] && p[1] + 1 > b.a[1] && p[2] < b.b[2] && p[2] + 1 > b.a[2];
+                    if (now_ >= 0 && blk[state_blk[now_]].flags & (F_AIR | F_REPL) && (!in || blk[state_blk[st]].flags & F_NOCOL)) busy = t, set_block(p[0], p[1], p[2], st);
+                } else if (mhit[2]) me.hot[me.sel] = state_blk[h.st];
+            }
+            world_drain();
+            world_stream(floor(me.pos[0]), floor(me.pos[2]));
+            camera(&f, eye, me.yaw, me.pitch, MIN(opt[O_FOV] * me.fov, 150), me.time + acc);
+            if (!hide) {
+                if (aim) outline(&f, &h, eye);
+                hud(fps, debug);
+            }
+            if (t - save > 30) {
+                save = t, player_file(true);
+                for (int i = 0; i < GRID * GRID; i++) chunk_save(world.s + i);
+            }
+            if (screen == GAME && hit[GLFW_KEY_ESCAPE]) screen = PAUSE;
+            else if (screen == GAME && hit[GLFW_KEY_E]) screen = BLOCKS_SCREEN, *typed = 0;
+            else if (screen == BLOCKS_SCREEN && blocks_screen()) screen = GAME;
+            else if (screen == PAUSE) {
+                int s = ui.s, bw = 200 * s, x = (ui.w - bw) / 2, y = ui.h / 3;
+                rect(0, 0, ui.w, ui.h, CRUST, 160);
+                center(y - 30 * s, s * 2, MAUVE, "Game menu");
+                if (button(x, y, bw, 20 * s, "Back to game", true) || hit[GLFW_KEY_ESCAPE]) screen = GAME;
+                if (button(x, y + 24 * s, bw, 20 * s, "Options", true)) screen = OPTIONS, back = PAUSE;
+                if (button(x, y + 48 * s, bw, 20 * s, "Save and quit to title", true)) player_file(true), world_close(), screen = TITLE, f.world = false, f.nsolid = f.ntrans = 0;
+            }
+        }
+        bool swap = false;
+        if (screen == OPTIONS && options_screen(world.open)) {
+            screen = back;
+            options_save();
+            if (world.open && world.rd != (int)opt[O_RD]) world_distance(opt[O_RD]);
+            swap = api != opt[O_API], api = opt[O_API];
+        }
+        present(&f, world.open ? me.time : (i64)(t * 20));
+        if (swap) {
+            if (!gpu_start(api, true, false)) die("neither Vulkan 1.3 nor OpenGL 4.6 is available");
+            world_remesh();
+        }
+    }
+    if (world.open) player_file(true), world_close();
+}
+
+static bool settle(int x, int z) {
+    world_drain();
+    world_stream(x, z);
+    return !atomic_load(&world.flying) && !atomic_load(&world.done) && !world.nup;
+}
+
+static void shot(const char *path, int pref, i64 seed, const double *at, float yaw, float pitch, i64 time, int rd) {
+    enum { SW = 1280, SH = 720 };
+    world_distance(rd);
+    world_open(seed);
+    player_file(false);
+    if (!gpu_start(pref, false, true)) die("that graphics API is not available");
+    double t = now();
+    u8 *px = xalloc(SW * SH * 4);
+    double eye[3] = {at[0], at[1], at[2]};
+    for (bool done = false; !done;) {
+        done = settle(floor(at[0]), floor(at[2]));
+        const Chunk *c = chunk_at((int)floor(at[0]) >> 4, (int)floor(at[2]) >> 4);
+        if (isnan(eye[1]) && c) eye[1] = c->height[((int)floor(at[2]) & 15) << 4 | ((int)floor(at[0]) & 15)] + MINY + 1 + 1.62;
+        Frame f = {.w = SW, .h = SH, .shot = done ? px : nullptr};
+        ui.w = SW, ui.h = SH, ui.s = 2;
+        view.warm = false;
+        me.pos[0] = eye[0], me.pos[1] = eye[1] - 1.62, me.pos[2] = eye[2], me.yaw = yaw, me.pitch = pitch, me.time = time;
+        camera(&f, isnan(eye[1]) ? (double[3]){at[0], 100, at[2]} : eye, yaw, pitch, 70, time);
+        if (done) {
+            double d[3];
+            Hit h;
+            look_dir(d);
+            if (raycast(eye, d, 5, &h)) outline(&f, &h, eye);
+            hud(0, true);
+        }
+        present(&f, time);
+        if (!done) usleep(1000);
+    }
+    printf("%s: %d chunks ready in %.0f ms\n", gpu->name, (2 * rd + 1) * (2 * rd + 1), (now() - t) * 1e3);
+    png_image p = {.version = PNG_IMAGE_VERSION, .width = SW, .height = SH, .format = PNG_FORMAT_RGBA};
+    for (int i = 0; i < SW * SH; i++) px[i * 4 + 3] = 255;
+    if (!png_image_write_to_file(&p, path, 0, px, 0, nullptr)) die("cannot write %s", path);
+    free(px);
+    world_close();
+    gpu_stop();
+}
+
+static double cpu_time(void) {
+    struct rusage r;
+    getrusage(RUSAGE_SELF, &r);
+    return r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) * 1e-6;
+}
+
+static void bench(int pref, int rd) {
+    world_distance(rd);
+    world_open(12345);
+    player_file(false);
+    if (!gpu_start(pref, false, true)) {
+        printf("%s: not available\n", API[pref]);
+        world_close();
+        return;
+    }
+    opt[O_VSYNC] = 0;
+    double t = now(), c = cpu_time(), eye[3] = {8, 110, 8}, worst = 0;
+    int n = 0;
+    while (!settle(8, 8)) {
+        Frame f = {.w = 1920, .h = 1080};
+        camera(&f, eye, 0, 20, 70, 6000);
+        present(&f, n++);
+    }
+    double load = now() - t, cores = (cpu_time() - c) / load;
+    size_t quads = 0;
+    for (int i = 0; i < GRID * GRID; i++) quads += world.s[i].nsolid + world.s[i].ntrans;
+    t = now(), n = 0;
+    for (double a = t, b; (b = now()) - t < 4; n++, a = b) {
+        if (n > 5) worst = MAX(worst, b - a);
+        Frame f = {.w = 1920, .h = 1080};
+        camera(&f, eye, (b - t) * 90, 20, 70, 6000);
+        present(&f, n);
+    }
+    t = now() - t;
+    struct rusage r;
+    getrusage(RUSAGE_SELF, &r);
+    int all = (2 * rd + 3) * (2 * rd + 3);
+    printf("%-7s rd %d: %d chunks in %.0f ms (%.0f/s, %.1f of %ld cores), %zu quads, %.0f fps, worst frame %.1f ms, peak RAM %ld MB\n", gpu->name, rd, all, load * 1e3, all / load, cores, sysconf(_SC_NPROCESSORS_ONLN), quads, n / t, worst * 1e3, r.ru_maxrss / 1024);
+    world_close();
+    gpu_stop();
+}
+
+static int failed;
+#define CHECK(c, ...) ((c) ? (void)printf("ok   " __VA_ARGS__) : (void)(failed++, printf("FAIL " __VA_ARGS__)), (void)puts(""))
+
+static Chunk *made[81];
+static u64 sums[81];
+
+static u64 chunk_sum(const Chunk *c) {
+    u64 h = 14695981039346656037ull;
+    for (int i = 0; i < c->top * 256; i++) h = (h ^ c->b[i]) * 1099511628211ull;
+    for (int i = 0; i < 256; i++) h = (h ^ c->biome[i]) * 1099511628211ull;
+    return h;
+}
+
+static void make_one(int i, void *u) {
+    Chunk *c = generate(i % 9 - 4, i / 9 - 4);
+    if (u) made[i] = c;
+    else {
+        sums[i] = chunk_sum(c);
+        chunk_drop(c);
+    }
+}
+
+static void tests(void) {
+    Arena a = nullptr;
+    char js1[] = "{\"a\":[1,-2.5e1,true,null],\"b\":{\"c\":\"x\\u00e9\\n\"}}", bad[] = "{\"a\":[1,", deep[] = "[\"\\u12\"]";
+    J *j = json(&a, js1);
+    CHECK(j && jget(j, "a")->kid->next->n == -25 && !strcmp(js(jget(j, "b"), "c"), "x\303\251\n"), "json parses values and escapes");
+    CHECK(!json(&a, bad) && !json(&a, deep), "json rejects truncated input");
+    afree(&a);
+    char ch[64], q[32];
+    challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", ch);
+    CHECK(!strcmp(ch, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), "sign-in PKCE matches RFC 7636");
+    CHECK(query("GET /?code=a%2Fb&state=z HTTP/1.1", "code", q, sizeof q) && !strcmp(q, "a/b"), "sign-in callback is decoded");
+    char *url = authorize_url("id", 1234, "c", "s");
+    CHECK(!strncmp(url, "https://login.live.com/oauth20_authorize.srf?", 45), "sign-in only opens login.live.com");
+    free(url);
+    CHECK(legacy_int(0, 100) == 60 && legacy_int(42, 10) == 0, "legacy random matches java.util.Random");
+    CHECK(nblk == 1311 && nstates == 37840 && S_STONE == 1 && ST("grass_block") == 9, "block table: %d blocks, %d states", nblk, nstates);
+    int empty = 0;
+    for (int i = 0; i < nstates; i++) empty += !state_get(i)->n && !strstr(blk[state_blk[i]].name, "wall");
+    CHECK(!empty, "every state has a model");
+    world_init(0), tints_init();
+    parallel(81, make_one, made);
+    parallel(81, make_one, nullptr);
+    int same = 0;
+    u64 all = 0;
+    for (int i = 0; i < 81; i++) same += chunk_sum(made[i]) == sums[i], all = all * 31 + sums[i];
+    CHECK(same == 81 && all == 0x44d44bc47578d098, "terrain is identical across threads (%016lx)", all);
+    int wrong = 0, dark = 0;
+    for (int i = 0; i < 81; i++)
+        for (int k = 0; k < 256; k++) wrong += made[i]->b[k] != ST("bedrock"), dark += at(made[i], k & 15, made[i]->height[k] + MINY, k >> 4) == S_AIR;
+    CHECK(!wrong && !dark, "bedrock floor and heightmaps hold");
+    Chunk *nb[9];
+    for (int i = 0; i < 9; i++) nb[i] = made[(3 + i / 3) * 9 + 3 + i % 3];
+    Mesh *m = mesh_build(nb), *m2 = mesh_build(nb);
+    CHECK(m->nsolid > 1000 && m->nsolid == m2->nsolid && !memcmp(m->v, m2->v, (m->nsolid + m->ntrans) * sizeof(Vtx)), "meshing is repeatable (%d quads)", (m->nsolid + m->ntrans) / 4);
+    free(m->v), free(m), free(m2->v), free(m2);
+    for (int i = 0; i < 81; i++) chunk_drop(made[i]);
+    int b1, b2;
+    u32 p1, p2, p3;
+    heap_take(100, &b1, &p1), heap_take(50, &b2, &p2), heap_give(b1, p1, 100), heap_take(60, &b1, &p3), heap_give(b1, p3, 60), heap_give(b2, p2, 50);
+    CHECK(!p3 && heap[0].n == 1 && heap[0].f[0].n == BLOCK_QUADS, "mesh memory is reused and merged");
+    memset(heap, 0, sizeof heap);
+    char keep[512], dir[] = "/tmp/whisker-XXXXXX";
+    memcpy(keep, home, sizeof keep);
+    if (!mkdtemp(dir)) die("cannot create a test folder");
+    snprintf(home, sizeof home, "%s", dir);
+    world_distance(2), world_open(0), player_file(false);
+    while (!settle(8, 8)) world.seen = world.nup, world_uploaded();
+    spawn();
+    double floor_y = me.pos[1];
+    me.pos[1] = me.old[1] += 3;
+    for (int i = 0; i < 40; i++) player_tick((Input){});
+    CHECK(me.ground && fabs(me.pos[1] - floor_y) < 1e-6, "player falls and lands");
+    me.vel[1] = 0;
+    double peak = me.pos[1];
+    for (int i = 0; i < 12; i++) player_tick((Input){.jump = !i}), peak = MAX(peak, me.pos[1]);
+    CHECK(fabs(peak - floor_y - 1.2522) < 1e-3, "jump peaks at 1.2522 blocks (%.4f)", peak - floor_y);
+    int gy = floor_y - 1, was = get_block(8, gy, 8);
+    set_block(8, gy + 9, 8, S_STONE), set_block(8, gy, 8, S_AIR);
+    CHECK(was != S_AIR && get_block(8, gy, 8) == S_AIR && get_block(8, gy + 9, 8) == S_STONE, "blocks can be broken and placed");
+    world_close(), world_open(0);
+    while (!settle(8, 8)) world.seen = world.nup, world_uploaded();
+    CHECK(get_block(8, gy, 8) == S_AIR && get_block(8, gy + 9, 8) == S_STONE, "edits survive a reload");
+    world_close();
+    char *rm = fmt("%s/saves/0/0.0.chunk", dir);
+    unlink(rm), *strrchr(rm, '/') = 0, rmdir(rm), *strrchr(rm, '/') = 0, rmdir(rm), rmdir(dir);
+    free(rm);
+    memcpy(home, keep, sizeof keep);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "", *base = getenv("WHISKER_HOME"), *data = getenv("XDG_DATA_HOME"), *user = getenv("HOME");
+    if (base) snprintf(home, sizeof home, "%s", base);
+    else if (data && *data == '/') snprintf(home, sizeof home, "%s/whisker", data);
+    else snprintf(home, sizeof home, "%s/.local/share/whisker", user ? user : ".");
+    bool test = !strcmp(mode, "--test"), draw = !strcmp(mode, "--shot"), perf = !strcmp(mode, "--bench"), fetch = !strcmp(mode, "--fetch");
+    if (*mode && !test && !draw && !perf && !fetch) {
+        puts("usage: whisker [--fetch | --test | --bench [distance] | --shot out.png opengl|vulkan [seed x y z yaw pitch time distance]]");
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    options_load();
+    pool.exit = thread_free;
+    pool_start();
+    if (*mode) {
+        const char *e = fetch_core();
+        if (e) die("%s", e);
+        if (fetch) {
+            if (!fetch_objects()) die("some files could not be downloaded");
+            puts("all files are present and verified");
+        } else assets_load();
+    }
+    if (test) tests();
+    if (!test && !fetch && !glfwInit()) die("cannot open a display");
+    if (draw) {
+        double at[3] = {argc > 5 ? atof(argv[5]) : 8.5, argc > 6 ? atof(argv[6]) : NAN, argc > 7 ? atof(argv[7]) : 8.5};
+        if (argc < 4) die("--shot needs a file and a graphics API");
+        shot(argv[2], !strcmp(argv[3], "vulkan") ? 2 : 1, argc > 4 ? atoll(argv[4]) : 0, at, argc > 8 ? atof(argv[8]) : 0, argc > 9 ? atof(argv[9]) : 15, argc > 10 ? atoll(argv[10]) : 6000, argc > 11 ? atoi(argv[11]) : 12);
+    }
+    if (perf) for (int i = 1; i < 3; i++) bench(i, argc > 2 ? atoi(argv[2]) : 12);
+    if (!*mode && loading()) {
+        assets_load();
+        if (!gpu_start(opt[O_API], true, false)) die("neither Vulkan 1.3 nor OpenGL 4.6 is available");
+        auth_start(false);
+        play();
+        gpu_stop();
+    }
+    if (!test && !fetch) glfwTerminate();
+    pool_stop();
+    return failed != 0;
+}
