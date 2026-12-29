@@ -907,14 +907,79 @@ static struct {
 static const char CSS[] =
     "window, headerbar { background: #1e1e2e; color: #cdd6f4; box-shadow: none; border: none; }"
     "headerbar button { color: #a6adc8; background: none; } headerbar button:hover { color: #cdd6f4; }"
-    ".logo { font-size: 58px; font-weight: 800; color: #cba6f7; } .sub { font-size: 16px; color: #a6adc8; }"
-    ".dock { background: #181825; padding: 18px 22px; } .name { font-size: 17px; font-weight: 700; } .note { color: #a6adc8; } .bad { color: #f38ba8; }"
-    ".face { background: #45475a; color: #f5c2e7; border-radius: 10px; min-width: 46px; min-height: 46px; font-size: 22px; font-weight: 800; }"
-    "button.sign { background: #313244; color: #cdd6f4; border: none; border-radius: 10px; padding: 10px 18px; font-weight: 600; box-shadow: none; text-shadow: none; }"
+    ".logo { color: #cba6f7; } .sub { color: #a6adc8; }"
+    ".dock { background: #181825; padding: 18px 22px; } .note { color: #a6adc8; } .bad { color: #f38ba8; }"
+    ".face { background: #45475a; color: #f5c2e7; border-radius: 0; min-width: 46px; min-height: 46px; }"
+    "button.sign { background: #313244; color: #cdd6f4; border: none; border-radius: 0; padding: 10px 18px; box-shadow: none; }"
     "button.sign:hover { background: #45475a; }"
-    "button.play { background: #a6e3a1; color: #11111b; border: none; border-radius: 10px; padding: 12px 56px; font-size: 20px; font-weight: 800; box-shadow: none; text-shadow: none; }"
+    "button.play { background: #a6e3a1; color: #11111b; border: none; border-radius: 0; padding: 12px 40px; box-shadow: none; }"
     "button.play:hover { background: #94e2d5; } button.play:disabled { background: #313244; color: #6c7086; } button:focus-visible { outline: 2px solid #b4befe; }"
     "progressbar trough { min-height: 6px; border-radius: 0; background: #313244; border: none; } progressbar progress { margin: 0; min-width: 2px; min-height: 6px; border-radius: 0; background: #cba6f7; border: none; }";
+
+static const char FONT[] =
+    "000000000000005f00000007000700147f147f14242a7f2a12231308646236495620500005030000001c2241000041221c002a1c7f1c2a08083e08080050300000080808080800606000002010080402"
+    "3e5149453e00427f400042615149462141454b311814127f1027454545393c4a49493001710905033649494936064949291e003636000000563600000814224100141414141400412214080201510906"
+    "324979413e7e1111117e7f494949363e414141227f4141221c7f494949417f090909013e4149497a7f0808087f00417f41002040413f017f081422417f404040407f020c027f7f0408107f3e4141413e"
+    "7f090909063e4151215e7f09192946464949493101017f01013f4040403f1f2040201f7f2018207f631408146307087008076151494543007f41410002040810200041417f0004020102044040404040"
+    "000102040020545454787f484444383844444420384444487f3854545418087e09010218a4a4a47c7f0804047800447d40002040443d007f1028440000417f40007c041804787c080404783844444438"
+    "fc1824241818242418fc7c080404084854545420043f4440203c4040207c1c2040201c3c4030403c44281028444c9090907c4464544c44000836410000007f000000413608000804081008";
+
+typedef struct {
+    char s[256];
+    int k, lines;
+    bool bold;
+} Pixels;
+
+static void pixel_draw(GtkDrawingArea *a, cairo_t *c, int w, int h, gpointer u) {
+    const Pixels *p = u;
+    GdkRGBA col;
+    gtk_widget_get_color(GTK_WIDGET(a), &col);
+    gdk_cairo_set_source_rgba(c, &col);
+    int adv = (6 + p->bold) * p->k, x = 0, y = p->lines > 1 && (int)strlen(p->s) * adv <= w ? h / 4 : 0;
+    for (const char *q = p->s; *q; q++) {
+        if (x && q[-1] == ' ' && x + (int)strcspn(q, " ") * adv > w && y + 18 * p->k <= h) x = 0, y += 10 * p->k;
+        if (*q > ' ' && *q < 127)
+            for (int i = 0; i < 5; i++) {
+                unsigned m;
+                sscanf(FONT + (*q - ' ') * 10 + i * 2, "%2x", &m);
+                for (int j = 0; j < 8; j++)
+                    if (m >> j & 1) cairo_rectangle(c, x + i * p->k, y + j * p->k, (1 + p->bold) * p->k, p->k);
+            }
+        x += adv;
+    }
+    cairo_set_antialias(c, CAIRO_ANTIALIAS_NONE);
+    cairo_fill(c);
+}
+
+static void pixel_set(GtkWidget *w, const char *s) {
+    Pixels *p = g_object_get_data(G_OBJECT(w), "pixels");
+    if (!strcmp(p->s, s)) return;
+    snprintf(p->s, sizeof p->s, "%s", s);
+    if (p->lines == 1) gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(w), (strlen(p->s) * (6 + p->bold) - 1) * p->k);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(w), GTK_ACCESSIBLE_PROPERTY_LABEL, p->s, -1);
+    gtk_widget_queue_draw(w);
+}
+
+static GtkWidget *pixel_new(const char *css, int k, bool bold, int lines, const char *s) {
+    GtkWidget *w = g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_LABEL, nullptr);
+    Pixels *p = g_new0(Pixels, 1);
+    p->k = k, p->bold = bold, p->lines = lines;
+    g_object_set_data_full(G_OBJECT(w), "pixels", p, g_free);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(w), pixel_draw, p, nullptr);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(w), (lines * 10 - 2) * k);
+    if (css) gtk_widget_add_css_class(w, css);
+    gtk_widget_set_halign(w, lines > 1 ? GTK_ALIGN_FILL : css ? GTK_ALIGN_START : GTK_ALIGN_CENTER), gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+    pixel_set(w, s);
+    return w;
+}
+
+static GtkWidget *pixel_button(const char *css, int k, const char *s, void (*fn)(void)) {
+    GtkWidget *b = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(b), pixel_new(nullptr, k, true, 1, s));
+    gtk_widget_add_css_class(b, css), gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    g_signal_connect(b, "clicked", fn, nullptr);
+    return b;
+}
 
 static void hub_scene(GtkDrawingArea *a, cairo_t *c, int w, int h, gpointer u) {
     (void)a, (void)u;
@@ -988,23 +1053,17 @@ static gboolean hub_tick(gpointer u) {
     else if (a == AUTH_ERR) t = fmt("%s", auth.msg);
     else if (e) t = fmt("%s", e);
     else t = fmt("%s", in ? "Ready to play" : a == AUTH_BUSY ? "Waiting for Microsoft, finish signing in in your browser" : "Sign in with the Microsoft account that owns Minecraft");
-    gtk_label_set_text(GTK_LABEL(hub.face), first);
-    gtk_label_set_text(GTK_LABEL(hub.name), in ? auth.name : "Not signed in");
-    gtk_label_set_text(GTK_LABEL(hub.note), t);
+    pixel_set(hub.face, first);
+    pixel_set(hub.name, in ? auth.name : "Not signed in");
+    pixel_set(hub.note, t);
     free(t);
     (a == AUTH_ERR || (e && !busy) ? gtk_widget_add_css_class : gtk_widget_remove_css_class)(hub.note, "bad");
-    gtk_button_set_label(GTK_BUTTON(hub.sign), in ? "Sign out" : a == AUTH_BUSY ? "Cancel" : "Sign in with Microsoft");
+    pixel_set(gtk_button_get_child(GTK_BUTTON(hub.sign)), in ? "SIGN OUT" : a == AUTH_BUSY ? "CANCEL" : "SIGN IN");
     gtk_widget_set_sensitive(hub.sign, !busy);
     gtk_widget_set_sensitive(hub.play, in && !busy && !hub.game);
     gtk_widget_set_opacity(hub.bar, busy);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(hub.bar), total ? MIN((double)done / total, 1) : 0);
     return u == nullptr;
-}
-
-static GtkWidget *hub_label(const char *css, const char *text) {
-    GtkWidget *l = gtk_label_new(text);
-    gtk_widget_add_css_class(l, css);
-    return l;
 }
 
 static void hub_open(GtkApplication *app) {
@@ -1017,21 +1076,22 @@ static void hub_open(GtkApplication *app) {
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_USER);
     hub.win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(hub.win), "Whisker"), gtk_window_set_default_size(GTK_WINDOW(hub.win), 900, 560);
-    GtkWidget *bar = gtk_header_bar_new(), *all = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *hero = gtk_overlay_new(), *art = gtk_drawing_area_new(), *title = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    GtkWidget *dock = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14), *who = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), gtk_label_new("")), gtk_window_set_titlebar(GTK_WINDOW(hub.win), bar);
+    GtkWidget *bar = gtk_header_bar_new(), *all = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *hero = gtk_overlay_new(), *art = gtk_drawing_area_new(), *title = gtk_box_new(GTK_ORIENTATION_VERTICAL, 20);
+    GtkWidget *dock = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14), *who = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)), gtk_window_set_titlebar(GTK_WINDOW(hub.win), bar);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(art), hub_scene, nullptr, nullptr);
     gtk_widget_set_vexpand(hero, true), gtk_overlay_set_child(GTK_OVERLAY(hero), art), gtk_overlay_add_overlay(GTK_OVERLAY(hero), title);
     gtk_widget_set_halign(title, GTK_ALIGN_CENTER), gtk_widget_set_valign(title, GTK_ALIGN_CENTER), gtk_widget_set_margin_bottom(title, 110);
-    gtk_box_append(GTK_BOX(title), hub_label("logo", "Whisker")), gtk_box_append(GTK_BOX(title), hub_label("sub", "Minecraft: Java Edition " VERSION));
+    GtkWidget *logo = pixel_new("logo", 9, true, 1, "WHISKER"), *sub = pixel_new("sub", 2, true, 1, "MINECRAFT: JAVA EDITION " VERSION), *tile = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_halign(logo, GTK_ALIGN_CENTER), gtk_widget_set_halign(sub, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(title), logo), gtk_box_append(GTK_BOX(title), sub);
     gtk_widget_add_css_class(dock, "dock"), gtk_widget_set_hexpand(who, true), gtk_widget_set_valign(who, GTK_ALIGN_CENTER);
-    hub.face = hub_label("face", ""), hub.name = hub_label("name", ""), hub.note = hub_label("note", ""), hub.bar = gtk_progress_bar_new();
-    gtk_label_set_xalign(GTK_LABEL(hub.name), 0), gtk_label_set_xalign(GTK_LABEL(hub.note), 0), gtk_label_set_ellipsize(GTK_LABEL(hub.note), PANGO_ELLIPSIZE_END);
-    hub.sign = gtk_button_new(), gtk_widget_add_css_class(hub.sign, "sign"), gtk_widget_set_valign(hub.sign, GTK_ALIGN_CENTER);
-    hub.play = gtk_button_new_with_label("Play"), gtk_widget_add_css_class(hub.play, "play");
-    g_signal_connect(hub.sign, "clicked", on_sign, nullptr), g_signal_connect(hub.play, "clicked", on_play, nullptr);
+    hub.face = pixel_new(nullptr, 4, true, 1, ""), hub.name = pixel_new("name", 2, true, 1, ""), hub.note = pixel_new("note", 2, false, 2, ""), hub.bar = gtk_progress_bar_new();
+    gtk_widget_add_css_class(tile, "face"), gtk_widget_set_valign(tile, GTK_ALIGN_CENTER), gtk_widget_set_hexpand(hub.face, true), gtk_box_append(GTK_BOX(tile), hub.face);
+    gtk_widget_set_hexpand_set(tile, true);
+    hub.sign = pixel_button("sign", 2, "", on_sign), hub.play = pixel_button("play", 4, "PLAY", on_play);
     gtk_box_append(GTK_BOX(who), hub.name), gtk_box_append(GTK_BOX(who), hub.note);
-    gtk_box_append(GTK_BOX(dock), hub.face), gtk_box_append(GTK_BOX(dock), who), gtk_box_append(GTK_BOX(dock), hub.sign), gtk_box_append(GTK_BOX(dock), hub.play);
+    gtk_box_append(GTK_BOX(dock), tile), gtk_box_append(GTK_BOX(dock), who), gtk_box_append(GTK_BOX(dock), hub.sign), gtk_box_append(GTK_BOX(dock), hub.play);
     gtk_box_append(GTK_BOX(all), hero), gtk_box_append(GTK_BOX(all), hub.bar), gtk_box_append(GTK_BOX(all), dock);
     gtk_window_set_child(GTK_WINDOW(hub.win), all);
     auth_start(false);
