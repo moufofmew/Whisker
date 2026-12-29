@@ -2257,15 +2257,15 @@ static float df_point(const Df *f, int x, int y, int z) {
     return r;
 }
 
-typedef struct { int n, min, step, cells, off, size; bool flat; } Plan;
+typedef struct { int n, min, step, off, size; bool flat; } Plan;
 
 static Plan plan(int min, int size, int step, int cell) {
     if (size == 1) step = cell;
     int hi = min + (size - 1) * step, m = ((min % cell) + cell) % cell;
-    if (!(step % cell) && !m) return (Plan){size, min, step, size, 0, 1, true};
+    if (!(step % cell) && !m) return (Plan){size, min, step, 0, 1, true};
     if (step != 1 && size != 1) die("unsupported upscale volume");
     int a = (min - m) / cell, b = (hi - ((hi % cell) + cell) % cell) / cell;
-    return (Plan){(hi % cell ? b + 1 : b) - a + 1, a * cell, cell, b - a + 1, a * cell - min, cell, false};
+    return (Plan){(hi % cell ? b + 1 : b) - a + 1, a * cell, cell, a * cell - min, cell, false};
 }
 
 static void upscale(const Df *f, const Vol *v, float *o) {
@@ -2846,18 +2846,24 @@ static Chunk *chunk_pack(Flat *f) {
     return realloc(c, sizeof *c + at * 2) ?: c;
 }
 
-static int chunk_get(const Chunk *c, int i) {
+static int chunk_sec(const Chunk *c, int i, const u16 **pal, const u8 **o) {
     u32 s = c->sec[i >> 12], bits = s & 15;
-    const u16 *pal = c->d + (s >> 4);
-    const u8 *o = (const u8 *)(pal + (1 << bits));
+    *pal = c->d + (s >> 4), *o = (const u8 *)(*pal + (1 << bits));
+    return bits;
+}
+
+static int chunk_get(const Chunk *c, int i) {
+    const u16 *pal;
+    const u8 *o;
+    int bits = chunk_sec(c, i, &pal, &o);
     i &= 4095;
     return bits == 4 ? pal[o[i >> 1] >> (i & 1) * 4 & 15] : bits == 8 ? pal[o[i]] : pal[bits ? i : 0];
 }
 
 static void chunk_row(const Chunk *c, int i, u16 *out) {
-    u32 s = c->sec[i >> 12], bits = s & 15;
-    const u16 *pal = c->d + (s >> 4);
-    const u8 *o = (const u8 *)(pal + (1 << bits));
+    const u16 *pal;
+    const u8 *o;
+    int bits = chunk_sec(c, i, &pal, &o);
     i &= 4095;
     if (bits == 4) for (int x = 0; x < 8; x++) out[x * 2] = pal[o[i / 2 + x] & 15], out[x * 2 + 1] = pal[o[i / 2 + x] >> 4];
     else if (bits == 8) for (int x = 0; x < 16; x++) out[x] = pal[o[i + x]];
@@ -3903,15 +3909,19 @@ static void shuffle(P3 *p, int n) {
     }
 }
 
-static int dirs_shuffled(int *o, int mask) {
-    int n = 0;
-    for (int i = 0; i < 6; i++)
-        if (mask >> i & 1) o[n++] = i;
+static int shuffled(int *o, int n) {
     for (int i = n; i > 1; i--) {
         int k = dint(i), t = o[i - 1];
         o[i - 1] = o[k], o[k] = t;
     }
     return n;
+}
+
+static int dirs_shuffled(int *o, int mask) {
+    int n = 0;
+    for (int i = 0; i < 6; i++)
+        if (mask >> i & 1) o[n++] = i;
+    return shuffled(o, n);
 }
 
 static float simplex(const Perlin *p, double x, double y) {
@@ -4292,6 +4302,8 @@ static const N *nth(const N *l, int i) {
 
 static int noise_pick(float v, int n) { return CLAMP((1.0f + v) / 2.0f, 0.0f, 0.9999f) * (float)n; }
 
+static float noise_at(const N *n, P3 p) { return noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]); }
+
 static int pick(const N *n, P3 p) {
     switch (n->op) {
     case S_WEIGHTED: {
@@ -4299,16 +4311,16 @@ static int pick(const N *n, P3 p) {
         for (int r = dint(n->i[0]); (r -= e->i[5]) >= 0;) e = e->next;
         return pick(e, p);
     }
-    case S_NOISE: return nth(n->kid, noise_pick(noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]), n->i[0]))->i[0];
+    case S_NOISE: return nth(n->kid, noise_pick(noise_at(n, p), n->i[0]))->i[0];
     case S_DUAL: {
         float s = n->f[1];
 #define SLOW(x_, z_) noise(n->ns + 1, (double)((float)(x_) * s), (double)((float)p.y * s), (double)((float)(z_) * s))
         double v = CLAMP(((double)SLOW(p.x, p.z) + 1) / 2, 0, 1);
-        int c = n->i[1] + v * (n->i[2] + 1 - n->i[1]), at = noise_pick(noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]), c);
+        int c = n->i[1] + v * (n->i[2] + 1 - n->i[1]), at = noise_pick(noise_at(n, p), c);
         return nth(n->kid, noise_pick(SLOW(p.x + at * 54545, p.z + at * 34234), n->i[0]))->i[0];
     }
     case S_THRESHOLD:
-        if ((double)noise(n->ns, p.x * n->d[0], p.y * n->d[0], p.z * n->d[0]) < (double)n->f[2]) return nth(n->k[1], dint(n->i[0]))->i[0];
+        if ((double)noise_at(n, p) < (double)n->f[2]) return nth(n->k[1], dint(n->i[0]))->i[0];
         if (dfloat() < n->f[3]) return nth(n->k[2], dint(n->i[1]))->i[0];
         return n->k[0]->i[0];
     case S_RANDINT: {
@@ -4567,7 +4579,7 @@ static N *feature(const J *j) {
         g->k[0]->d[1] = jnum(c, "generate_crack_chance", 1), g->k[0]->d[2] = jnum(c, "base_crack_size", 2), g->i[1] = jnum(c, "crack_point_offset", 2);
         g->k[1] = jget(j, "distribution_points") ? ints(jget(j, "distribution_points")) : ints(json(&W.mem, strcpy(anew(&W.mem, 80), "{\"type\":\"uniform\",\"min_inclusive\":3,\"max_inclusive\":4}")));
         g->k[2] = jget(j, "point_offset") ? ints(jget(j, "point_offset")) : ints(json(&W.mem, strcpy(anew(&W.mem, 80), "{\"type\":\"uniform\",\"min_inclusive\":1,\"max_inclusive\":2}")));
-        g->i[2] = jnum(j, "min_gen_offset", -16), g->i[3] = jnum(j, "max_gen_offset", 16), g->d[0] += 0, n->d[0] = jnum(j, "noise_multiplier", 0.05);
+        g->i[2] = jnum(j, "min_gen_offset", -16), g->i[3] = jnum(j, "max_gen_offset", 16), n->d[0] = jnum(j, "noise_multiplier", 0.05);
         noise_build(n->ns, json(&W.mem, strcpy(anew(&W.mem, 80), "{\"base_octave\":-4,\"base_amplitude\":0.955388882960065}")), nullptr, W.seed);
     } else if (!strcmp(t, "root_system")) {
         n->op = E_ROOTS, n->k[0] = pred(jget(j, "allowed_tree_position")), n->k[1] = placed(jget(j, "feature")), n->k[2] = states(jget(j, "root_state_provider")), n->k[3] = states(jget(j, "hanging_root_state_provider"));
@@ -5366,11 +5378,7 @@ static int face_dirs(int *o, int mask, int skip) {
     int n = 0;
     for (int i = 0; i < 6; i++)
         if (mask >> order[i] & 1 && order[i] != skip) o[n++] = order[i];
-    for (int i = n; i > 1; i--) {
-        int k = dint(i), t = o[i - 1];
-        o[i - 1] = o[k], o[k] = t;
-    }
-    return n;
+    return shuffled(o, n);
 }
 
 static int face_state(int block, P3 p, int d) {
@@ -6541,7 +6549,7 @@ static Mesh *mesh_build(Chunk *const nb[9]) {
     if (a->n[1]) memcpy(m->v + a->n[0], a->v[1], a->n[1] * sizeof(Vtx));
     return m;
 }
-enum { GTEX = 1024, PANO = 6, ICON_LAYERS = 4, SMOOTH = 1024, GUI = 2048 };
+enum { GTEX = 1024, PANO = 6, ICON_LAYERS = 4, GUI = 2048 };
 
 typedef struct {
     char name[72];
@@ -7493,6 +7501,12 @@ static void gl_chunks(const Draw *d, int n, float cut) {
     }
 }
 
+static void gl_full(int pipe, const float o[4]) {
+    glUseProgram(gl.prog[pipe]);
+    glUniform4fv(0, 1, o);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 static void gl_draw(const Frame *f) {
     if (gl.w != f->w || gl.h != f->h) {
         glDeleteTextures(2, gl.color), glDeleteTextures(1, &gl.depth);
@@ -7553,9 +7567,7 @@ static void gl_draw(const Frame *f) {
     if (f->pano) {
         pano_view(f, o);
         glDisable(GL_BLEND);
-        glUseProgram(gl.prog[P_PANO]);
-        glUniform4fv(0, 1, o);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        gl_full(P_PANO, o);
     }
     glEnable(GL_BLEND);
     glUseProgram(gl.prog[P_UI]);
@@ -7569,12 +7581,10 @@ static void gl_draw(const Frame *f) {
     gl_ui(c, f->back);
     if (f->blur) {
         glDisable(GL_BLEND);
-        glUseProgram(gl.prog[P_BLUR]);
         for (int i = 0; i < 6; i++) {
             glBindFramebuffer(GL_FRAMEBUFFER, gl.fbo[~i & 1]);
             glBindTextureUnit(3, gl.color[i & 1]);
-            glUniform4f(0, i & 1 ? 0 : 1.f / f->w, i & 1 ? 1.f / f->h : 0, 0, f->blur);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            gl_full(P_BLUR, (float[]){i & 1 ? 0 : 1.f / f->w, i & 1 ? 1.f / f->h : 0, 0, f->blur});
         }
         glEnable(GL_BLEND);
         glUseProgram(gl.prog[P_UI]);
@@ -8223,9 +8233,10 @@ static void world_drain(void) {
     }
 }
 
-static Task *task(int cx, int cz, void (*run)(Job *)) {
+static Task *task(int cx, int cz, void (*run)(Job *), Chunk *const *nb) {
     Task *t = xalloc(sizeof *t);
     t->j.run = run, t->cx = cx, t->cz = cz;
+    for (int k = 0; nb && k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
     atomic_fetch_add(&world.flying, 1);
     return t;
 }
@@ -8238,7 +8249,7 @@ static Slot *claim(int cx, int cz) {
 
 static Chunk *want_raw(int cx, int cz) {
     Slot *s = claim(cx, cz);
-    if (!s->raw && !s->gen) s->gen = true, submit(&task(cx, cz, raw_run)->j);
+    if (!s->raw && !s->gen) s->gen = true, submit(&task(cx, cz, raw_run, nullptr)->j);
     return s->raw;
 }
 
@@ -8249,8 +8260,7 @@ static Decor *want_decor(int cx, int cz) {
     bool all = true;
     for (int k = 0; k < 9; k++) all &= (nb[k] = want_raw(cx + k % 3 - 1, cz + k / 3 - 1)) != nullptr;
     if (!all) return nullptr;
-    Task *t = task(cx, cz, decor_run);
-    for (int k = 0; k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
+    Task *t = task(cx, cz, decor_run, nb);
     s->dress = true;
     submit(&t->j);
     return nullptr;
@@ -8261,7 +8271,7 @@ static void want_chunk(Slot *s) {
     bool all = true;
     for (int k = 0; k < 9; k++) all &= (de[k] = want_decor(s->cx + k % 3 - 1, s->cz + k / 3 - 1)) != nullptr;
     if (!want_raw(s->cx, s->cz) || !all) return;
-    Task *t = task(s->cx, s->cz, final_run);
+    Task *t = task(s->cx, s->cz, final_run, nullptr);
     for (int k = 0; k < 9; k++) atomic_fetch_add(&de[k]->refs, 1), t->de[k] = de[k];
     atomic_fetch_add(&s->raw->refs, 1), t->nb[4] = s->raw;
     s->busy = true;
@@ -8296,8 +8306,7 @@ static void world_stream(int px, int pz) {
             bool all = true;
             for (int k = 0; k < 9; k++) all &= (nb[k] = chunk_at(x + k % 3 - 1, z + k / 3 - 1)) != nullptr;
             if (!all) continue;
-            Task *t = task(x, z, mesh_run);
-            for (int k = 0; k < 9; k++) atomic_fetch_add(&nb[k]->refs, 1), t->nb[k] = nb[k];
+            Task *t = task(x, z, mesh_run, nb);
             s->busy = true, s->sent = s->ver;
             submit(&t->j);
         }
@@ -8714,7 +8723,6 @@ static struct {
     double t;
     const void *drag, *focus;
     char tip[256];
-    bool boxed;
 } ui;
 
 static void sound_ui(void);
@@ -8846,7 +8854,7 @@ static bool press(float x, float y, float w, float h, bool on) {
     return true;
 }
 
-static void tooltip(const char *s, bool boxed) { snprintf(ui.tip, sizeof ui.tip, "%s", s), ui.boxed = boxed; }
+static void tooltip(const char *s) { snprintf(ui.tip, sizeof ui.tip, "%s", s); }
 
 static bool button(int x, int y, int w, const char *s, bool on) {
     bool hot = over(x, y, w, 20);
@@ -8859,7 +8867,7 @@ static bool icon_button(int x, int y, const char *name, int n, const char *tip, 
     bool hot = over(x, y, 20, 20);
     draw(!on ? "widget/button_disabled" : hot ? "widget/button_highlighted" : "widget/button", x, y, 20, 20);
     draw(name, x + (20 - n) / 2, y + (20 - n) / 2, n, n);
-    if (hot) tooltip(tip, true);
+    if (hot) tooltip(tip);
     return press(x, y, 20, 20, on);
 }
 
@@ -9752,7 +9760,7 @@ static void item_tip(int id) {
                     n += snprintf(s + n, sizeof s - n, "\n#5555ff%s", tr(strf("itemGroup.%s", TAB[t].title)));
                     break;
                 }
-    tooltip(s, true);
+    tooltip(s);
 }
 
 static bool same(Stack a, Stack b) { return a.n && b.n && a.id == b.id; }
@@ -9841,7 +9849,7 @@ static void inventory_screen(void) {
             draw(strf("container/creative_inventory/tab_%s_%s_%d", t < 7 ? "top" : "bottom", pass ? "selected" : "unselected", col + 1), tx, ty, 26, 32);
             draw_stack((Stack){item_find(TAB[t].icon), 1}, tx + 5, ty + 8 + (t < 7 ? 1 : -1));
             if (over(tx + 2, ty + 3, 21, 27)) {
-                tooltip(tr(strf("itemGroup.%s", TAB[t].title)), true);
+                tooltip(tr(strf("itemGroup.%s", TAB[t].title)));
                 if (mhit[0]) was = t, mhit[0] = false;
             }
         }
@@ -9856,7 +9864,7 @@ static void inventory_screen(void) {
         for (int i = 0; i < 27; i++) if (slot_at(x + 9 + i % 9 * 18, y + 54 + i / 9 * 18, me.inv + 9 + i, true, nullptr)) slot_click(me.inv + 9 + i, -1);
         if (over(x + 172, y + 111, 18, 18)) {
             draw("container/slot_highlight_back", x + 169, y + 108, 24, 24), draw("container/slot_highlight_front", x + 169, y + 108, 24, 24);
-            if (!inv.held.n) tooltip(tr("inventory.binSlot"), true);
+            if (!inv.held.n) tooltip(tr("inventory.binSlot"));
             if (mhit[0]) {
                 if (down[GLFW_KEY_LEFT_SHIFT] || down[GLFW_KEY_RIGHT_SHIFT]) memset(me.inv, 0, sizeof me.inv);
                 inv.held.n = 0;
@@ -9879,7 +9887,7 @@ static void inventory_screen(void) {
                 for (int q = 0; q < 9; q++) none &= !inv.bar[k / 9][q].n;
                 if (none && k % 9 == k / 9) {
                     draw_stack((Stack){item_find("paper"), 1}, sx, sy);
-                    if (over(sx - 1, sy - 1, 18, 18)) tooltip(trs("inventory.hotbarInfo", "C", strf("%d", k / 9 + 1)), true);
+                    if (over(sx - 1, sy - 1, 18, 18)) tooltip(trs("inventory.hotbarInfo", "C", strf("%d", k / 9 + 1)));
                     continue;
                 }
             } else if (k < n) s = (Stack){list >= 0 ? tab_items[list][k] : inv.found[k], 1};
@@ -10048,7 +10056,7 @@ static struct {
     u8 *of;
     const u64 *both, *inside;
     SoundSet set[160];
-    int ns, delay, playing;
+    int ns, delay;
     double tick;
     float gain[C_UI + 1];
     int fade, under;
@@ -10859,9 +10867,10 @@ static void tests(void) {
     CHECK(nsaves && !strcmp(saves[0].name, "a / b") && saves[0].seed == -5, "worlds are listed with their name and seed");
     save_delete(saves), saves_load();
     CHECK(nsaves == 1 && strcmp(saves[0].dir, "x"), "deleted worlds are gone");
-    char *rm = fmt("%s/saves/0/0.0.chunk", dir);
-    unlink(rm), *strrchr(rm, '/') = 0, rmdir(rm), *strrchr(rm, '/') = 0, rmdir(rm), rmdir(dir);
-    free(rm);
+    save_delete(saves);
+    char *left = fmt("%s/saves", dir);
+    CHECK(!rmdir(left) && !rmdir(dir), "tests clean up after themselves");
+    free(left);
     memcpy(home, keep, sizeof keep);
     sound_data();
     int heard = 0, silent = 0;
